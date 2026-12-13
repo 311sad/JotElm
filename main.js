@@ -1,0 +1,5860 @@
+const { Plugin, Modal, Menu, Notice, FuzzySuggestModal, Component, ItemView, Platform, MarkdownRenderer, TFile, TFolder, getAllTags, setIcon, moment } = require("obsidian");
+const { PluginSettingTab, Setting, editorInfoField, setTooltip } = require("obsidian");
+
+const JOURNALS = "日记";
+const NOTES = "03 资源";
+const SECTION = "随手记";
+const journalHeadings = new Set([SECTION, "今天值得记住的事", "哪条笔记派上了用场"]);
+const dayFormat = "YYYY-MM-DD";
+const FLOAT_VIEW = "roadmap-journal-capture";
+const GLOBAL_KEY = "CommandOrControl+Alt+J";
+
+function electronRemote(win) {
+  try { return win.require("@electron/remote"); }
+  catch {
+    try { return win.electron?.remote || win.require("electron").remote; }
+    catch { return null; }
+  }
+}
+
+function dailyFile(file) {
+  return file instanceof TFile && /^日记\/\d{4}-\d{2}-\d{2}\.md$/.test(file.path);
+}
+
+function stamp() {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  return "sj-" + Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+}
+
+function records(source, file) {
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const entries = [];
+  const repeats = new Map();
+  let heading = "";
+  let fence = "";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const mark = line.match(/^(\x60{3,}|~{3,})/);
+    if (mark) {
+      if (!fence) fence = mark[1];
+      else if (mark[1].startsWith(fence)) fence = "";
+      continue;
+    }
+    if (fence) continue;
+    if (/^#{1,6} /.test(line)) {
+      heading = line.replace(/^#+ /, "").trim();
+      continue;
+    }
+    if (!journalHeadings.has(heading)) continue;
+    const first = line.match(/^- (?:\[([ xX])\] )?(?:(\d{2}:\d{2})[ \t]+)?(.*)$/);
+    if (!first) continue;
+    const start = i;
+    const body = [first[3]];
+    while (i + 1 < lines.length && /^ {2}/.test(lines[i + 1])) {
+      body.push(lines[++i].slice(2));
+    }
+    const raw = body.join("\n").trim();
+    const block = raw.match(/(?:^|\s)\^([A-Za-z0-9-]+)$/);
+    const text = (block ? raw.slice(0, block.index) : raw).trim();
+    if (!text) continue;
+    const time = first[2] || "";
+    const fingerprint = JSON.stringify([heading, time, text]);
+    const occurrence = repeats.get(fingerprint) || 0;
+    repeats.set(fingerprint, occurrence + 1);
+    entries.push({
+      file, day: file.basename, time, text, start, end: i + 1,
+      id: block?.[1] || "", task: first[1] !== undefined,
+      done: first[1]?.toLowerCase() === "x",
+      key: block ? block[1] : file.basename + fingerprint + occurrence
+    });
+  }
+  return entries;
+}
+
+function itemLine(item) {
+  const box = item.task ? (item.done ? "[x] " : "[ ] ") : "";
+  const time = item.time ? item.time + " " : "";
+  return "- " + box + time + item.text.trim().replace(/\r\n/g, "\n").replace(/\n/g, "\n  ") + " ^" + item.id;
+}
+
+function sectionBounds(lines, name) {
+  let start = -1;
+  let fence = "";
+  for (let i = 0; i < lines.length; i++) {
+    const mark = lines[i].match(/^(\x60{3,}|~{3,})/);
+    if (mark) {
+      if (!fence) fence = mark[1];
+      else if (mark[1].startsWith(fence)) fence = "";
+      continue;
+    }
+    if (fence || !/^#{1,2} /.test(lines[i])) continue;
+    if (start >= 0) return {start, end:i};
+    if (lines[i].trimEnd() === "## " + name) start = i + 1;
+  }
+  return {start, end:lines.length};
+}
+
+function appendSection(source, name, block) {
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const lines = source.split(/\r?\n/);
+  const {start,end} = sectionBounds(lines,name);
+  if (start < 0) return source.trimEnd() + eol + eol + "## " + name + eol + eol + block.replace(/\n/g,eol) + eol;
+  let pos = end;
+  while (pos > start && !lines[pos-1].trim()) pos--;
+  lines.splice(pos,0,...(pos === start ? [""] : []),...block.split("\n"));
+  return lines.join(eol);
+}
+
+function appendItem(source, item) {
+  return appendSection(source,SECTION,itemLine(item));
+}
+
+function latestEntry(source, heading) {
+  const lines = source.split(/\r?\n/);
+  const {start,end} = sectionBounds(lines,heading);
+  if (start < 0) return "";
+  const entries = lines.slice(start,end).join("\n").trim().split(/(?:^|\n)- /);
+  return entries.map(s => s.trim()).filter(Boolean).pop() || "";
+}
+
+const PROJECTS = "01 项目";
+const QUESTIONS = NOTES + "/问题";
+function contextKind(file, cache) {
+  if (/^(模板|04 归档|附件)\//.test(file.path)) return "";
+  const type = String(cache?.frontmatter?.类型 || cache?.frontmatter?.type || "").trim();
+  if (/^(项目|project)$/i.test(type)) return "项目";
+  if (/^(问题|question)$/i.test(type)) return "问题";
+  if (file.path.startsWith(PROJECTS + "/")) return "项目";
+  if (file.path.startsWith(QUESTIONS + "/")) return "问题";
+  return "";
+}
+
+function plainExcerpt(text) {
+  return text.replace(/!?\[\[([^\]|]+?)(?:\|([^\]]+))?\]\]/g,(_m,link,alias) => alias || link.split("/").pop())
+    .replace(/\s+/g," ").trim();
+}
+
+function safeTitle(input) {
+  const clean = input.replace(/[\x00-\x1f<>:"/\\|?*#\[\]\^]/g, " ").trim().replace(/\s+/g, " ").slice(0, 80).replace(/[. ]+$/, "");
+  if (!clean) return "未命名想法";
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
+}
+
+function report(error) {
+  new Notice(error?.message || String(error), 6000);
+}
+
+function button(parent, label, run, options = {}) {
+  const b = parent.createEl("button", { cls: options.cls || "sj-link", attr: {type:"button","aria-label":label,title:label} });
+  if (options.icon) setIcon(b.createSpan({cls:"sj-icon"}), options.icon);
+  if (!options.iconOnly) b.createSpan({text:label});
+  b.onclick = async ev => {
+    ev.preventDefault();
+    if (b.disabled) return;
+    b.disabled = true;
+    try { await run(ev); } catch (e) { report(e); }
+    finally { b.disabled = false; }
+  };
+  return b;
+}
+
+class Journal extends Plugin {
+  async onload() {
+    this.pages = new Map();
+    this.contexts = new Map();
+    this.contextReads = new WeakMap();
+    this.links = new Map();
+    this.panels = new Set();
+    this.knownNotes = new Map();
+    this.queue = Promise.resolve();
+    this.indexing = new WeakMap();
+    this.ready = false;
+    this.live = true;
+    this.drafts = new Map();
+    this.system = new JournalSystem(this);
+    this.addChild(this.system);
+    if (Platform.isDesktopApp) {
+      this.folderBrowser = this.addChild(new FolderBrowser(this));
+      this.addChild(new FormatToolbar(this));
+      this.registerView(FLOAT_VIEW, leaf => new FloatingCapture(leaf, this));
+      this.addCommand({id:"float", name:"打开桌面速记小窗", callback:() => this.openFloat().catch(report)});
+      this.remote = electronRemote(window);
+      this.enableGlobalShortcut();
+    }
+    this.addCommand({id:"open-question",name:"新建问题页",callback:() => new SourceModal(this).open()});
+    const quick = () => new QuickCapture(this).open();
+    this.addRibbonIcon("square-pen", this.manifest.name+" · 记一条", quick);
+    this.addCommand({id:"capture", name:"记一条", callback:quick, hotkeys:[{modifiers:["Mod","Shift"],key:"J"}]});
+    this.registerEvent(this.app.workspace.on("file-menu",(menu,file) => {
+      const page = this.contexts.get(file.path);
+      if (!page) return;
+      menu.addItem(option => option.setTitle("引用一条速记").setIcon("quote").onClick(() => new RecordPicker(this,file).open()));
+      const mode = page.kind === "项目" ? "记进展" : "补判断";
+      menu.addItem(option => option.setTitle(mode).setIcon("pencil").onClick(() => new ContinueModal(this,mode,page).open()));
+    }));
+    const vault = this.app.vault;
+    this.registerEvent(vault.on("modify", f => { if (dailyFile(f)) this.refreshDay(f).catch(report); }));
+    this.registerEvent(vault.on("create", f => { if (dailyFile(f)) this.refreshDay(f).catch(report); }));
+    this.registerEvent(vault.on("delete", f => this.forget(f, f.path)));
+    this.registerEvent(vault.on("rename", (f, old) => {
+      if (f instanceof TFolder) followDestinationRename(this.app,old,f.path);
+      this.forget(f, old);
+      if (dailyFile(f)) this.refreshDay(f).catch(report);
+      if (f instanceof TFile) {
+        this.rememberNote(f);
+        this.readContext(f).catch(report);
+      }
+    }));
+    this.registerEvent(this.app.metadataCache.on("changed", (f,data) => {
+      this.rememberNote(f);
+      this.readContext(f,data).catch(report);
+      if (dailyFile(f)) this.changed();
+    }));
+    this.app.workspace.onLayoutReady(async () => {
+      if (!this.live) return;
+      const all = vault.getMarkdownFiles();
+      for (const file of all) this.rememberNote(file);
+      try {
+        await Promise.all(all.map(f => dailyFile(f) ? this.refreshDay(f) : this.readContext(f)));
+      } catch (e) { report(e); }
+      this.ready = true;
+      this.changed();
+    });
+  }
+  onunload() {
+    this.live = false;
+    clearTimeout(this.timer);
+    for (const draft of this.drafts.values()) {
+      for (const part of draft.files) if (part.preview) URL.revokeObjectURL(part.preview);
+    }
+    for (const leaf of this.app.workspace.getLeavesOfType(FLOAT_VIEW)) leaf.detach();
+  }
+  enableGlobalShortcut() {
+    const shortcuts = this.remote?.globalShortcut;
+    const open = () => {
+      if (this.live) this.openFloat().catch(report);
+    };
+    try {
+      if (!shortcuts || shortcuts.isRegistered(GLOBAL_KEY) || !shortcuts.register(GLOBAL_KEY, open)) {
+        new Notice("全局快捷键注册失败，请从"+this.system.reportTitle+"菜单打开速记小窗。");
+        return;
+      }
+      this.globalEnabled = true;
+      const release = () => {
+        if (!this.globalEnabled) return;
+        this.globalEnabled = false;
+        shortcuts.unregister(GLOBAL_KEY);
+      };
+      this.register(release);
+      this.registerDomEvent(window, "unload", release);
+    } catch {
+      new Notice("全局快捷键暂不可用，仍可从"+this.system.reportTitle+"菜单打开小窗。");
+    }
+  }
+  async openFloat() {
+    if (this.openingFloat) return;
+    this.openingFloat = true;
+    try {
+      const workspace = this.app.workspace;
+      let leaf = workspace.getLeavesOfType(FLOAT_VIEW)[0];
+      if (!leaf) {
+        const windows = this.remote?.BrowserWindow;
+        const before = new Set(windows?.getAllWindows().map(w => w.id) || []);
+        leaf = workspace.openPopoutLeaf({size:{width:440,height:340}});
+        try {
+          await leaf.setViewState({type:FLOAT_VIEW,active:true});
+        } catch (error) {
+          leaf.detach();
+          throw error;
+        }
+        if (leaf.view instanceof FloatingCapture && !leaf.view.nativeWindow && windows) {
+          const created = windows.getAllWindows().filter(w => !before.has(w.id));
+          if (created.length === 1) leaf.view.bindWindow(created[0]);
+        }
+      }
+      await workspace.revealLeaf(leaf);
+      if (leaf.view instanceof FloatingCapture) leaf.view.activate();
+    } finally {
+      this.openingFloat = false;
+    }
+  }
+  changed() {
+    if (!this.live) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      for (const panel of this.panels) panel.refresh();
+    }, 70);
+  }
+  async refreshDay(file) {
+    const revision = (this.indexing.get(file) || 0) + 1;
+    this.indexing.set(file, revision);
+    const path = file.path;
+    const data = await this.app.vault.cachedRead(file);
+    if (!this.live || this.indexing.get(file) !== revision || file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) return;
+    this.pages.set(path, records(data, file));
+    this.changed();
+  }
+  forget(file, path) {
+    this.pages.delete(path);
+    this.contexts.delete(path);
+    const id = this.knownNotes.get(path);
+    if (id && this.links.get(id) === file) this.links.delete(id);
+    this.knownNotes.delete(path);
+    this.changed();
+  }
+  rememberNote(file) {
+    const previous = this.knownNotes.get(file.path);
+    const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.["速记来源"];
+    if (id === previous) return;
+    if (previous && this.links.get(previous) === file) this.links.delete(previous);
+    this.knownNotes.delete(file.path);
+    if (typeof id === "string" && id) {
+      this.links.set(id, file);
+      this.knownNotes.set(file.path, id);
+    }
+    this.changed();
+  }
+  async readContext(file, data) {
+    const path = file.path;
+    const cache = this.app.metadataCache.getFileCache(file);
+    const revision = (this.contextReads.get(file) || 0) + 1;
+    this.contextReads.set(file,revision);
+    const kind = contextKind(file,cache);
+    if (!kind || file.extension !== "md") {
+      if (this.contexts.delete(path)) this.changed();
+      return;
+    }
+    const text = typeof data === "string" ? data : await this.app.vault.cachedRead(file);
+    if (!this.live || this.contextReads.get(file) !== revision || this.app.vault.getAbstractFileByPath(path) !== file) return;
+    const latest = latestEntry(text,kind === "问题" ? "判断记录" : "进展与决定");
+    this.contexts.set(path,{file,kind,text,latest,next:String(cache?.frontmatter?.下一步 || "")});
+    this.changed();
+  }
+  async ensureAnchor(original) {
+    if (!original.id) return this.update(original,{});
+    const content = await this.app.vault.read(original.file);
+    const current = records(content,original.file).find(item => item.id === original.id);
+    if (!current) throw Error("原话已移动或删除，请重新选择记录");
+    return current;
+  }
+  originLink(item, sourcePath) {
+    return this.app.fileManager.generateMarkdownLink(item.file,sourcePath,"#^" + item.id,item.day + (item.time ? " " + item.time : "") + " 原话");
+  }
+  async revisit(original, text) {
+    const item = await this.serialize(() => this.ensureAnchor(original));
+    const today = JOURNALS + "/" + moment().format(dayFormat) + ".md";
+    await this.capture(text.trim() + "\n回看 " + this.originLink(item,today));
+  }
+  addSource(original, target, title, reason, folder) {
+    return this.serialize(async () => {
+      const vault = this.app.vault;
+      const item = original ? await this.ensureAnchor(original) : null;
+      if (!target && !title.trim()) throw Error("请写下要继续想的问题");
+      const path = target?.path || folder.prefix() + safeTitle(title) + ".md";
+      if (!target && vault.getAbstractFileByPath(path)) throw Error("已有同名问题，请选中已有页面");
+      const date = moment().format(dayFormat);
+      const use = item ? "- " + date + (reason.trim() ? " · " + reason.trim().replace(/\n/g,"\n  ") : "") + "\n  !" + this.originLink(item,path) : "";
+      if (!target) {
+        const content = "---\n类型: 问题\n创建: " + date + "\n---\n\n## 判断记录\n\n## 引用与依据\n\n" + use + (use ? "\n" : "");
+        target = await vault.create(path,content);
+        folder.remember(target);
+      } else if (use) {
+        await vault.process(target, content => content.includes(use) ? content : appendSection(content,"引用与依据",use));
+      }
+      await this.readContext(target);
+      return target;
+    });
+  }
+  recordUseIndex() {
+    const uses = new Map();
+    const cache = this.app.metadataCache;
+    const add = (file, outgoing, origin) => {
+      for (const link of outgoing) {
+        const block = link.link.match(/^(.*?)#\^([A-Za-z0-9-]+)$/);
+        if (!block) continue;
+        const target = block[1] ? cache.getFirstLinkpathDest(block[1],file.path) : file;
+        if (!target || !dailyFile(target)) continue;
+        const key = target.path + "#" + block[2];
+        const list = uses.get(key) || [];
+        if (!list.some(row => row.file === file && row.anchor === origin.anchor)) list.push({file,...origin});
+        uses.set(key,list);
+      }
+    };
+    for (const page of this.contexts.values()) {
+      const metadata = cache.getFileCache(page.file);
+      add(page.file,[...(metadata?.links || []),...(metadata?.embeds || [])],{label:page.file.basename,anchor:""});
+    }
+    for (const entries of this.pages.values()) {
+      if (!entries.length) continue;
+      const file = entries[0].file;
+      const links = cache.getFileCache(file)?.links || [];
+      let i = 0;
+      for (const link of links) {
+        const line = link.position.start.line;
+        while (i < entries.length && entries[i].end <= line) i++;
+        const entry = entries[i];
+        if (entry && entry.start <= line) add(file,[link],{label:entry.day + " 的补记",anchor:entry.id ? "#^" + entry.id : ""});
+      }
+    }
+    return uses;
+  }
+  serialize(action) {
+    const result = this.queue.then(action);
+    this.queue = result.catch(() => {});
+    return result;
+  }
+  async dayFile(date) {
+    const vault = this.app.vault;
+    const path = JOURNALS + "/" + date + ".md";
+    let file = vault.getAbstractFileByPath(path);
+    if (file instanceof TFile) return file;
+    if (!vault.getAbstractFileByPath(JOURNALS)) await vault.createFolder(JOURNALS);
+    const template = vault.getAbstractFileByPath("模板/日记模板.md");
+    const content = template instanceof TFile ? (await vault.read(template)).replace(/\{\{(?:date|title)\}\}/g, date) : "[[首页]]\n";
+    try { return await vault.create(path, content); }
+    catch (e) {
+      file = vault.getAbstractFileByPath(path);
+      if (file instanceof TFile) return file;
+      throw e;
+    }
+  }
+  async saveAttachments(files, sourcePath) {
+    const links = [];
+    const {vault, fileManager} = this.app;
+    for (const part of files) {
+      if (!part.saved || vault.getAbstractFileByPath(part.saved.path) !== part.saved) {
+        const extension = part.file.name.match(/\.[A-Za-z0-9]{1,16}$/)?.[0] || "";
+        const stem = extension ? part.file.name.slice(0,-extension.length) : part.file.name;
+        const name = safeTitle(stem) + extension;
+        const data = await part.file.arrayBuffer();
+        const path = await fileManager.getAvailablePathForAttachment(name,sourcePath);
+        part.saved = await vault.createBinary(path,data);
+      }
+      // Vault-relative links remain valid when a capture is promoted into another folder.
+      links.push((part.image ? "!" : "") + "[[" + part.saved.path + "]]");
+    }
+    return links;
+  }
+  capture(text, files = []) {
+    if (!text.trim() && !files.length) return Promise.reject(Error("请先写一句话或添加附件"));
+    const now = moment();
+    return this.serialize(async () => {
+      const file = await this.dayFile(now.format(dayFormat));
+      const links = await this.saveAttachments(files,file.path);
+      const content = [text.trim(), ...links].filter(Boolean).join("\n");
+      const item = {id:stamp(), text:content, time:now.format("HH:mm")};
+      await this.app.vault.process(file, source => appendItem(source, item));
+      await this.refreshDay(file).catch(report);
+    });
+  }
+  async update(original, change) {
+    let updated;
+    await this.app.vault.process(original.file, source => {
+      const item = records(source, original.file).find(r => r.key === original.key);
+      if (!item) throw Error("这条记录已变动，请回到时间线再试");
+      if ("text" in change && item.text !== original.text) throw Error("原文已更新，请重新打开后再编辑");
+      updated = {...item, ...change, id:item.id || stamp()};
+      updated.key = updated.id;
+      const lines = source.split(/\r?\n/);
+      lines.splice(item.start, item.end - item.start, itemLine(updated));
+      const eol = source.includes("\r\n") ? "\r\n" : "\n";
+      return lines.map(s => s.replace(/\n/g, eol)).join(eol);
+    });
+    await this.refreshDay(original.file).catch(report);
+    return updated;
+  }
+  task(item, done) {
+    return this.serialize(() => this.update(item, {task:true, done}));
+  }
+  promote(original, title, folder) {
+    return this.serialize(async () => {
+      const item = original.id ? records(await this.app.vault.read(original.file), original.file).find(r => r.key === original.key) : await this.update(original, {});
+      if (!item) throw Error("原记录已变动，请刷新后重试");
+      if (this.links.has(item.id)) return this.links.get(item.id);
+      const name = folder.prefix() + safeTitle(title);
+      let path = name + ".md";
+      let index = 1;
+      while (this.app.vault.getAbstractFileByPath(path)) path = name + " " + (++index) + ".md";
+      const origin = this.app.fileManager.generateMarkdownLink(item.file, path, "#^" + item.id, item.day + (item.time ? " " + item.time : ""));
+      const content = "---\n创建: " + moment().format(dayFormat) + "\n速记来源: " + JSON.stringify(item.id) + "\n---\n\n" + item.text + "\n\n来自 " + origin + "\n";
+      const file = await this.app.vault.create(path, content);
+      folder.remember(file);
+      this.links.set(item.id, file);
+      this.knownNotes.set(path, item.id);
+      this.changed();
+      return file;
+    });
+  }
+}
+
+function composer(plugin, el, onSaved, location) {
+  const key = "roadmap-journal:draft:" + location;
+  if (!plugin.drafts.has(key)) {
+    plugin.drafts.set(key, {
+      text: plugin.app.loadLocalStorage(key) || "",
+      files: [], saving: false, listeners: new Set()
+    });
+  }
+  const draft = plugin.drafts.get(key);
+  const box = el.createDiv({cls:"sj-composer"});
+  const area = box.createEl("textarea", {attr:{"aria-label":"速记正文",placeholder:"写下此刻的想法，或粘贴一张截图…",rows:"3"}});
+  const tray = box.createDiv({cls:"sj-attachments"});
+  const foot = box.createDiv({cls:"sj-composefoot"});
+  const picker = box.createEl("input",{type:"file",attr:{multiple:"",hidden:"","aria-label":"选择附件"}});
+  const attach = button(foot,"附件",() => picker.click(),{icon:"paperclip"});
+  const hint = foot.createSpan({cls:"sj-hint",text:"Enter 记录 · Shift + Enter 换行"});
+  const save = button(foot,"记下",submit,{cls:"sj-primary", icon:"arrow-up"});
+
+  function notify() {
+    for (const render of draft.listeners) render();
+  }
+  function render() {
+    if (area.value !== draft.text) area.value = draft.text;
+    area.readOnly = draft.saving;
+    attach.disabled = draft.saving;
+    save.disabled = draft.saving;
+    hint.setText(draft.saving ? "正在保存…" : "Enter 记录 · Shift + Enter 换行");
+    tray.empty();
+    for (const part of draft.files) {
+      const chip = tray.createDiv({cls:"sj-attachment",attr:{title:part.file.name}});
+      if (part.preview) chip.createEl("img",{attr:{src:part.preview,alt:part.file.name}});
+      else setIcon(chip.createSpan({cls:"sj-icon"}),"file");
+      chip.createSpan({cls:"sj-filename",text:part.file.name});
+      const remove = button(chip,"移除 " + part.file.name,() => {
+        if (draft.saving) return;
+        draft.files = draft.files.filter(f => f !== part);
+        if (part.preview) URL.revokeObjectURL(part.preview);
+        notify();
+      },{icon:"x",iconOnly:true});
+      remove.disabled = draft.saving;
+    }
+  }
+  function addFiles(files) {
+    if (draft.saving) return;
+    for (const file of files) {
+      const image = /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(file.name);
+      draft.files.push({file,image,preview:image ? URL.createObjectURL(file) : null});
+    }
+    notify();
+    area.focus();
+  }
+  picker.onchange = () => { addFiles(Array.from(picker.files)); picker.value = ""; };
+  area.onpaste = e => {
+    const files = Array.from(e.clipboardData?.files || []);
+    if (!files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    addFiles(files);
+  };
+  box.ondragover = e => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    box.addClass("is-dragging");
+  };
+  box.ondragleave = e => {
+    if (!box.contains(e.relatedTarget)) box.removeClass("is-dragging");
+  };
+  box.ondrop = e => {
+    box.removeClass("is-dragging");
+    if (!e.dataTransfer?.files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    addFiles(Array.from(e.dataTransfer.files));
+  };
+  area.oninput = () => {
+    draft.text = area.value;
+    plugin.app.saveLocalStorage(key,draft.text);
+    if (draft.listeners.size > 1) notify();
+  };
+  async function submit() {
+    if (draft.saving) return;
+    if (!draft.text.trim() && !draft.files.length) { area.focus(); return; }
+    draft.saving = true;
+    notify();
+    try {
+      await plugin.capture(draft.text,draft.files);
+      for (const part of draft.files) if (part.preview) URL.revokeObjectURL(part.preview);
+      draft.files = [];
+      draft.text = "";
+      plugin.app.saveLocalStorage(key,"");
+    } finally {
+      draft.saving = false;
+      notify();
+    }
+    if (box.isConnected) onSaved();
+  }
+  area.onkeydown = e => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    submit().catch(report);
+  };
+  draft.listeners.add(render);
+  render();
+  return {area, dispose:() => draft.listeners.delete(render)};
+}
+
+class QuickCapture extends Modal {
+  constructor(plugin) { super(plugin.app); this.plugin = plugin; }
+  onOpen() {
+    this.setTitle("记一条");
+    this.contentEl.addClass("sj-root");
+    this.editor = composer(this.plugin, this.contentEl, () => { new Notice("已记入今日日记"); this.close(); }, "quick");
+    this.editor.area.focus();
+  }
+  onClose() {
+    this.editor?.dispose();
+    this.contentEl.empty();
+  }
+}
+
+class FloatingCapture extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+  }
+  getViewType() { return FLOAT_VIEW; }
+  getDisplayText() { return "速记小窗"; }
+  getIcon() { return "square-pen"; }
+  async onOpen() {
+    this.contentEl.empty();
+    const root = this.contentEl.createDiv({cls:"sj-root sj-float"});
+    const header = root.createDiv({cls:"sj-float-head"});
+    this.status = header.createSpan({text:"随手记"});
+    this.pin = button(header,"置顶",() => {
+      const win = this.nativeWindow;
+      if (!win || win.isDestroyed()) return;
+      win.setAlwaysOnTop(!win.isAlwaysOnTop());
+      this.updatePin();
+    },{icon:"pin"});
+    this.pin.hidden = true;
+    this.editor = composer(this.plugin, root, () => {
+      this.status.setText("已记入今日日记 · " + moment().format("HH:mm"));
+      this.editor.area.focus();
+    }, "quick");
+    root.onkeydown = e => {
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.leaf.detach();
+      }
+    };
+    const child = root.ownerDocument.defaultView;
+    if (child !== window) {
+      try { this.bindWindow(electronRemote(child)?.getCurrentWindow()); }
+      catch { /* The desktop bridge can become available after the view has opened. */ }
+    }
+    this.editor.area.focus();
+  }
+  bindWindow(win) {
+    if (!win || win.isDestroyed() || win.id === this.plugin.remote?.getCurrentWindow()?.id) return;
+    this.nativeWindow = win;
+    this.originalPin = win.isAlwaysOnTop();
+    win.setAlwaysOnTop(true);
+    this.pin.hidden = false;
+    this.updatePin();
+  }
+  updatePin() {
+    const pinned = this.nativeWindow.isAlwaysOnTop();
+    this.pin.setAttr("aria-pressed",String(pinned));
+    this.pin.title = pinned ? "取消置顶" : "置顶";
+    this.pin.lastElementChild.setText(pinned ? "已置顶" : "置顶");
+  }
+  activate() {
+    const win = this.nativeWindow;
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    this.contentEl.ownerDocument.defaultView.focus();
+    this.editor?.area.focus();
+  }
+  async onClose() {
+    this.editor?.dispose();
+    const win = this.nativeWindow;
+    if (win && !win.isDestroyed()) win.setAlwaysOnTop(this.originalPin);
+    this.contentEl.empty();
+  }
+}
+
+class NoteTitle extends Modal {
+  constructor(plugin, item) { super(plugin.app); this.plugin = plugin; this.item = item; }
+  onOpen() {
+    this.setTitle("转成独立笔记");
+    this.contentEl.addClass("sj-root");
+    const form = this.contentEl.createEl("form",{cls:"sj-note-form"});
+    const input = form.createEl("input",{type:"text",attr:{"aria-label":"笔记标题",placeholder:"笔记标题",required:"true",maxlength:"80"}});
+    input.value = safeTitle(this.item.text.split("\n")[0].replace(/[[\]*_]/g,"")).slice(0,36);
+    const folder = destinationFolder(form,this.app,"note",NOTES);
+    form.createEl("p",{cls:"sj-hint",text:"保留指向原始速记的链接。"});
+    const save = form.createEl("button",{text:"创建笔记",cls:"sj-primary",attr:{type:"submit"}});
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (!input.value.trim() || save.disabled) return;
+      save.disabled = true;
+      try {
+        const file = await this.plugin.promote(this.item,input.value,folder);
+        this.close();
+        await this.app.workspace.getLeaf("tab").openFile(file);
+      } catch (err) { report(err); save.disabled = false; }
+    };
+    input.focus(); input.select();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class EditRecord extends Modal {
+  constructor(plugin, item) { super(plugin.app); this.plugin = plugin; this.item = item; }
+  onOpen() {
+    this.setTitle("编辑速记");
+    this.contentEl.addClass("sj-root");
+    const box = this.contentEl.createDiv({cls:"sj-composer"});
+    const area = box.createEl("textarea",{attr:{"aria-label":"编辑速记正文",rows:"5"}});
+    area.value = this.item.text;
+    const foot = box.createDiv({cls:"sj-composefoot"});
+    foot.createSpan({text:this.item.day + " " + this.item.time,cls:"sj-hint"});
+    button(foot,"保存",async () => {
+      const text = area.value.trim();
+      if (!text) throw Error("请保留要记录的正文");
+      await this.plugin.serialize(() => this.plugin.update(this.item,{text}));
+      this.close();
+    },{cls:"sj-primary"});
+    area.focus();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class RecordPicker extends FuzzySuggestModal {
+  constructor(plugin, file) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.file = file;
+    this.setPlaceholder("用日期或原话查找速记");
+  }
+  getItems() {
+    return [...this.plugin.pages.values()].flat().sort((a,b) => b.day.localeCompare(a.day) || b.start - a.start);
+  }
+  getItemText(item) { return item.day + " " + item.time + " · " + plainExcerpt(item.text); }
+  onChooseItem(item) { new SourceModal(this.plugin,item,this.file).open(); }
+}
+
+class SourceModal extends Modal {
+  constructor(plugin, item = null, destination = null) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.item = item;
+    this.destination = destination;
+  }
+  onOpen() {
+    this.setTitle(this.item ? "把这句原话用在哪里？" : "新建问题页");
+    const form = this.contentEl.createEl("form",{cls:"sj-root sj-dialog"});
+    let select;
+    if (this.item) {
+      form.createEl("blockquote",{text:plainExcerpt(this.item.text)});
+      const label = form.createEl("label",{text:"引用到"});
+      select = label.createEl("select");
+      select.createEl("option",{text:"新建问题页",attr:{value:""}});
+      for (const kind of ["问题","项目"]) {
+        const group = select.createEl("optgroup",{attr:{label:kind}});
+        const pages = [...this.plugin.contexts.values()].filter(p => p.kind === kind);
+        pages.sort((a,b) => b.file.stat.mtime - a.file.stat.mtime);
+        for (const {file} of pages) group.createEl("option",{text:file.basename,attr:{value:file.path}});
+      }
+    }
+    const label = form.createEl("label",{text:"问题"});
+    const name = label.createEl("input",{type:"text",attr:{placeholder:"你想继续弄明白什么？",required:"",maxlength:"80"}});
+    const folder = destinationFolder(form,this.app,"question",QUESTIONS);
+    if (select) select.onchange = () => {
+      label.hidden = folder.label.hidden = Boolean(select.value);
+      name.required = !select.value;
+    };
+    let reason;
+    if (this.item) reason = form.createEl("label",{text:"为什么引用它（可选）"}).createEl("textarea",{attr:{rows:"2",placeholder:"它支持了哪个想法，或留下了什么疑问？"}});
+    const save = form.createEl("button",{text:this.item ? "保存引用" : "创建问题页",cls:"sj-primary",attr:{type:"submit"}});
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (save.disabled) return;
+      save.disabled = true;
+      try {
+        const target = select?.value ? this.plugin.app.vault.getAbstractFileByPath(select.value) : null;
+        if (select?.value && !(target instanceof TFile)) throw Error("所选页面已移动，请重新选择");
+        const file = await this.plugin.addSource(this.item,target,name.value,reason?.value || "",folder);
+        this.close();
+        await this.app.workspace.getLeaf("tab").openFile(file);
+      } catch(err) { report(err); save.disabled = false; }
+    };
+    if (select && this.destination) {
+      select.value = this.destination.path;
+      select.onchange();
+    }
+    (this.destination && reason ? reason : select || name).focus();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class ContinueModal extends Modal {
+  constructor(plugin, mode, subject) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.mode = mode;
+    this.subject = subject;
+  }
+  onOpen() {
+    const {mode,subject} = this;
+    const next = mode === "更新下一步";
+    const revisit = mode === "今天再想";
+    this.setTitle(mode);
+    const form = this.contentEl.createEl("form",{cls:"sj-root sj-dialog"});
+    form.createEl("p",{text:revisit ? subject.day + " · " + plainExcerpt(subject.text) : subject.file.basename});
+    const field = form.createEl("textarea",{attr:{rows:"4",required:"","aria-label":mode,placeholder:next ? "下次回来时，从哪件具体的事开始？" : "写下这次的新想法或进展…"}});
+    if (next) field.value = subject.next;
+    const save = form.createEl("button",{text:revisit ? "写入今日日记" : "保存",cls:"sj-primary",attr:{type:"submit"}});
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const text = field.value.trim();
+      if (!text || save.disabled) return;
+      save.disabled = true;
+      try {
+        if (revisit) await this.plugin.revisit(subject,text);
+        else if (next) {
+          await this.app.fileManager.processFrontMatter(subject.file, fm => {
+            if (String(fm.下一步 || "") !== subject.next) throw Error("下一步已更新，请重新打开");
+            fm.下一步 = text;
+          });
+        } else {
+          const section = subject.kind === "问题" ? "判断记录" : "进展与决定";
+          const line = "- " + moment().format("YYYY-MM-DD HH:mm") + " · " + text.replace(/\n/g,"\n  ");
+          await this.app.vault.process(subject.file,source => appendSection(source,section,line));
+          await this.plugin.readContext(subject.file);
+        }
+        new Notice(revisit ? "今天的补记已保存，可从原话回看" : "已保存",1800);
+        this.close();
+      } catch(err) { report(err); save.disabled = false; }
+    };
+    field.focus();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+const CHECKIN_REPORT = "roadmap-journal-report";
+const CHECKIN_SIDE = "roadmap-journal-actions";
+const HISTORY_VIEW = "roadmap-journal-history";
+const REPORT_SECTION_KEY = "roadmap-journal:report-section";
+const REPORT_SECTIONS = [
+  ["project","项目","folder-kanban"],
+  ["note","笔记","notebook-text"],
+  ["checkin","打卡","calendar-check"]
+];
+const CHECKIN_WEEK = [1,2,3,4,5,6,7];
+const checkinToday = () => moment().format(dayFormat);
+const checkinPlanEnd = today => moment(today,dayFormat).endOf("month").format(dayFormat);
+
+function validCheckinDate(day) {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < "1900-01-01") return false;
+  const time = Date.parse(day);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0,10) === day;
+}
+
+function validCheckinCycle(cycle,start,from) {
+  return cycle && Number.isSafeInteger(cycle.active) && cycle.active>0 &&
+    Number.isSafeInteger(cycle.rest) && cycle.rest>0 && Number.isSafeInteger(cycle.active+cycle.rest) &&
+    validCheckinDate(cycle.anchor) && cycle.anchor>=start && cycle.anchor<=from;
+}
+
+// Work in calendar dates, not local elapsed hours. Crossing a DST boundary
+// or skipping a check-in never shifts the next scheduled rest day.
+function cycleOffset(cycle,date) {
+  return ((Date.parse(date)-Date.parse(cycle.anchor))/86400000) % (cycle.active+cycle.rest);
+}
+
+function checkinPeriod(goal,date) {
+  for (let i=goal.periods.length-1; i>=0; i--) {
+    if (goal.periods[i].from<=date) return goal.periods[i];
+  }
+  return null;
+}
+
+function validateCheckins(goals) {
+  const ids = new Set();
+  const weekdays = days => Array.isArray(days) && days.every(n => CHECKIN_WEEK.includes(n));
+  if (!Array.isArray(goals)) throw Error("打卡数据格式有误");
+  for (const g of goals) {
+    if (!g || typeof g.id !== "string" || !g.id || ids.has(g.id) || !validCheckinDate(g.start) ||
+        typeof g.name !== "string" || !g.name.trim() || /[\r\n]/.test(g.name) ||
+        typeof g.archived !== "boolean" || !weekdays(g.weekdays) || !g.weekdays.length ||
+        !Array.isArray(g.checks) || !g.checks.every(d => validCheckinDate(d) && d >= g.start) ||
+        !Array.isArray(g.periods) || g.periods[0]?.from !== g.start ||
+        (g.cycle!=null && !validCheckinCycle(g.cycle,g.start,g.periods.at(-1)?.from)) ||
+        !g.periods.every((p,i) => p && validCheckinDate(p.from) && weekdays(p.days) &&
+          (p.cycle==null || validCheckinCycle(p.cycle,g.start,p.from)) &&
+          (!i || p.from > g.periods[i-1].from))) throw Error("打卡目标或记录格式有误");
+    ids.add(g.id);
+  }
+}
+
+// Each schedule change starts a new period. Never recalculate past expectations
+// from the current schedule. A completed day survives an edit or archive that day.
+function checkinDue(goal,date,weekday,checked) {
+  const period = checkinPeriod(goal,date);
+  if (!period) return false;
+  const scheduled = period.cycle
+    ? cycleOffset(period.cycle,date)<period.cycle.active
+    : period.days.includes(weekday || new Date(date).getUTCDay() || 7);
+  return scheduled || (checked ?? goal.checks.includes(date));
+}
+
+function checkinStats(goals,start,end) {
+  const result = {done:0,planned:0,activeDays:0,fullDays:0,best:0,current:0,days:[]};
+  const today = checkinToday();
+  if (!validCheckinDate(start) || !validCheckinDate(end) || start > end || start > today) return result;
+  const stop = Date.parse(end > today ? today : end);
+  const indexes = goals.map(g => new Set(g.checks));
+  // UTC date arithmetic over local ISO dates keeps the loop independent of DST.
+  for (let ms=Date.parse(start); ms<=stop; ms+=86400000) {
+    const d = new Date(ms);
+    const date = d.toISOString().slice(0,10);
+    const weekday = d.getUTCDay() || 7;
+    let done = 0, planned = 0;
+    for (let i=0; i<goals.length; i++) {
+      const checked = indexes[i].has(date);
+      if (!checkinDue(goals[i],date,weekday,checked)) continue;
+      planned++;
+      if (checked) done++;
+    }
+    result.days.push({date,done,planned});
+    if (!planned) continue;
+    result.done += done;
+    result.planned += planned;
+    if (done === planned) result.fullDays++;
+    if (done) {
+      result.activeDays++;
+      result.best = Math.max(result.best,++result.current);
+    } else if (date < today) result.current = 0;
+  }
+  return result;
+}
+
+function checkinSummary(source,date,goals) {
+  const planned = goals.filter(g => checkinDue(g,date));
+  const names = planned.filter(g => g.checks.includes(date)).map(g => g.name.replace(/[\\[\]*_~<>\x60#|]/g,"\\$&"));
+  const marker = " ^sj-checkin-" + date;
+  const line = "- 打卡 " + names.length + " / " + planned.length + (names.length ? " · " + names.join("、") : "") + marker;
+  const previous = source.split(/\r?\n/).find(s => s.startsWith("- 打卡 ") && s.endsWith(marker));
+  if (previous) return source.replace(previous,() => line);
+  return appendSection(source,"打卡记录",line);
+}
+
+function setSchedule(goal,from,days,cycle) {
+  goal.periods = goal.periods.filter(p => p.from < from);
+  const last = goal.periods.at(-1);
+  if (cycle) {
+    if (last?.cycle?.anchor===cycle.anchor && last.cycle.active===cycle.active && last.cycle.rest===cycle.rest) return;
+    goal.periods.push({from,days:[],cycle:{...cycle}});
+  } else if (!last || last.cycle || last.days.join()!==days.join()) {
+    goal.periods.push({from,days:[...days]});
+  }
+}
+
+// Read-only vault reports. Only counts are cached, never the note bodies.
+class InsightIndex {
+  constructor(app) { this.app = app; this.reset(); }
+  reset() { this.counts = new WeakMap(); }
+  invalidate(file) { this.counts.delete(file); }
+
+  static attachmentFolder(vault) {
+    const configured = vault.getConfig?.("attachmentFolderPath");
+    // "/" and "./" store attachments beside notes, not in a dedicated folder.
+    return typeof configured === "string" ? configured.replace(/^\/+|\/+$/g,"") : "";
+  }
+  static isAttachment(path,attachments) {
+    if (path.startsWith("附件/")) return true;
+    if (!attachments || attachments === ".") return false;
+    return attachments.startsWith("./") ? ("/"+path).includes(attachments.slice(1)+"/") : path.startsWith(attachments+"/");
+  }
+
+  date(value) {
+    if (typeof value === "number" || value instanceof Date) {
+      const d = new Date(value);
+      const local = [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+      return validCheckinDate(local) ? local : "";
+    }
+    const parts = String(value ?? "").trim().match(/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?=$|[T\s])/);
+    if (!parts) return "";
+    const day = parts[1]+"-"+parts[2].padStart(2,"0")+"-"+parts[3].padStart(2,"0");
+    return validCheckinDate(day) ? day : "";
+  }
+
+  status(raw,fallback) {
+    const key = raw.toLowerCase().replace(/[\s_-]+/g,"");
+    if (/^(进行中|进行|执行中|在做|doing|inprogress|active|ongoing|started)$/.test(key)) return "进行中";
+    if (/^(待开始|未开始|待办|计划中|todo|backlog|planned|pending|notstarted)$/.test(key)) return "待开始";
+    if (/^(完成|已完成|已完结|done|complete|completed|finished)$/.test(key)) return "已完成";
+    if (/^(暂停|已暂停|搁置|已搁置|挂起|阻塞|hold|onhold|paused|blocked|waiting)$/.test(key)) return "暂停";
+    if (/^(已取消|取消|放弃|已放弃|canceled|cancelled|abandoned)$/.test(key)) return "已取消";
+    if (/^(归档|已归档|archive|archived)$/.test(key)) return "已归档";
+    return raw || fallback;
+  }
+
+  metadata(file,kind,attachments=InsightIndex.attachmentFolder(this.app.vault)) {
+    const {path,basename} = file;
+    // Recompute both folder keys from the current path on each refresh. Only
+    // body counts can be reused when a note or one of its parents moves.
+    const directory = path.substring(0,path.lastIndexOf("/"));
+    const folder = directory.split("/",1)[0];
+    if (InsightIndex.isAttachment(path,attachments)) return;
+    if (kind === "project" && (path === "首页.md" || folder === "模板")) return;
+    const cache = this.app.metadataCache.getFileCache(file);
+    const fm = Object.create(null);
+    for (const [key,value] of Object.entries(cache?.frontmatter || {}))
+      fm[key.toLowerCase().replace(/[\s_-]+/g,"")] = Array.isArray(value) ? value[0] : value;
+    const text = value => typeof value === "string" ? value.trim() : "";
+    const type = text(fm.类型) || text(fm.type);
+    const archive = path.startsWith("04 归档/");
+    const project = (path.startsWith(PROJECTS+"/") && !/^(问题|question)$/i.test(type)) || /^(项目|project)$/i.test(type) ||
+      (archive && (/^04 归档\/(01 项目|项目|projects?)\//i.test(path) || "下一步" in fm ||
+        cache?.headings?.some(h => h.heading === "怎样算完成")));
+    if (kind === "project" && !project) return;
+    const journal = path.startsWith(JOURNALS+"/");
+    const dateOf = keys => {
+      for (const key of keys) {
+        const raw = fm[key];
+        // A numeric completion flag or progress percentage isn't a timestamp.
+        if (typeof raw === "number" && raw < 1e9) continue;
+        const date = this.date(typeof raw === "number" && raw < 1e11 ? raw*1000 : raw);
+        if (date) return date;
+      }
+      return "";
+    };
+    const created = dateOf(["创建","创建日期","创建时间","created","createdat","createddate","日期","date"]) ||
+      (journal && this.date(basename)) || this.date(file.stat.ctime);
+    const completed = dateOf(["完成日期","完成时间","完成","completed","completedat","completeddate","completiondate","finished","finishedat","done"]);
+    const done = completed || fm.完成 === true || fm.completed === true || fm.done === true;
+    return {file,path,title:basename,created,completed,folder,directory,
+      status:this.status(text(fm.状态)||text(fm.status),done ? "已完成" : archive ? "已归档" : project ? "进行中" : ""),
+      type:/^project$/i.test(type) ? "项目" : type || folder,
+      next:text(fm.下一步)||text(fm.next)||text(fm.nextaction)};
+  }
+
+  wordCount(source) {
+    let han = 0;
+    const body = source
+      .replace(/^\uFEFF?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,"")
+      .replace(/<!--[\s\S]*?-->|%%[\s\S]*?%%|<[^>\n]+>/g," ")
+      .replace(/!\[\[[^\]\n]+\]\]|!\[[^\]\n]*\]\([^\n)]*\)/g," ")
+      .replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,(_,path,label) => label || path.split("/").pop())
+      .replace(/\[([^\]\n]*)\]\([^\n)]*\)/g,"$1")
+      .replace(/https?:\/\/[^\s<>\u3000-\u9fff]+|^\s*(?:[-+*]\s+\[[ xX]\]|\d+[.)](?=\s))|(?:^|\s)\^[a-zA-Z0-9-]+[ \t]*$/gm," ")
+      .replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu,() => { han++; return " "; });
+    return han + (body.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)?.length || 0);
+  }
+
+  words(file) {
+    const counts = this.counts;
+    const stamp = file.stat.mtime + ":" + file.stat.size;
+    const previous = counts.get(file);
+    if (previous?.stamp === stamp) return previous.promise;
+    const promise = this.app.vault.cachedRead(file).then(raw => this.wordCount(raw));
+    counts.set(file,{stamp,promise});
+    promise.catch(() => { if (counts.get(file)?.promise === promise) counts.delete(file); });
+    return promise;
+  }
+
+  async rows(kind) {
+    const rows = [];
+    let skipped = 0;
+    const attachments = InsightIndex.attachmentFolder(this.app.vault);
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      const row = this.metadata(file,kind,attachments);
+      if (!row) continue;
+      if (!row.created) { skipped++; continue; }
+      rows.push(row);
+    }
+    if (kind === "project") {
+      rows.skipped = skipped;
+      return rows;
+    }
+    // Bound simultaneous reads even on a first run with a large vault.
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < rows.length) {
+        const row = rows[cursor++];
+        try { row.words = await this.words(row.file); }
+        catch { skipped++; }
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(8,rows.length)},worker));
+    const result = rows.filter(r => r.words !== undefined);
+    result.skipped = skipped;
+    return result;
+  }
+}
+
+// Only write into an existing, visible destination. The three creation dialogs
+// remember their choices independently and never recreate a renamed directory.
+const destinationKey = kind => "roadmap-journal:folder:"+kind;
+function followDestinationRename(app,from,to) {
+  if (!from || !to || from === to) return;
+  for (const kind of ["note","project","question"]) {
+    const key = destinationKey(kind);
+    const saved = app.loadLocalStorage(key);
+    if (typeof saved === "string" && (saved === from || saved.startsWith(from+"/")))
+      app.saveLocalStorage(key,to+saved.slice(from.length));
+  }
+}
+function destinationFolder(form,app,kind,legacy) {
+  const {vault} = app;
+  const key = destinationKey(kind);
+  const label = form.createEl("label",{cls:"sj-destination",text:"保存到"});
+  const select = label.createEl("select",{attr:{"aria-label":"保存到文件夹"}});
+  const attachments = InsightIndex.attachmentFolder(vault);
+  const folders = new Map([["",null]]);
+  select.createEl("option",{text:"根目录",attr:{value:""}});
+  const available = vault.getAllFolders(false).filter(f => f.path && f.path!=="/" &&
+    !InsightIndex.isAttachment(f.path+"/",attachments));
+  for (const folder of available.sort((a,b)=>a.path.localeCompare(b.path,"zh-CN",{numeric:true}))) {
+    folders.set(folder.path,folder);
+    select.createEl("option",{text:folder.path,attr:{value:folder.path}});
+  }
+  let preferred = app.loadLocalStorage(key);
+  if (!folders.has(preferred)) preferred = legacy;
+  if (!folders.has(preferred) && kind !== "note") {
+    // An explicitly typed page is a stronger hint than a folder number or name.
+    const expected = kind === "project" ? /^(项目|project)$/i : /^(问题|question)$/i;
+    let newest = -1;
+    for (const file of vault.getMarkdownFiles()) {
+      const parent = file.parent?.path;
+      if (!folders.has(parent) || file.stat.mtime <= newest || /^(模板|04 归档)(\/|$)/.test(parent)) continue;
+      const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!expected.test(String(fm?.类型 || fm?.type || "").trim())) continue;
+      preferred = parent;
+      newest = file.stat.mtime;
+    }
+  }
+  if (!folders.has(preferred) && vault.getConfig?.("newFileLocation")==="folder")
+    preferred = vault.getConfig("newFileFolderPath");
+  select.value = folders.has(preferred) ? preferred : "";
+  return {
+    label,
+    prefix() {
+      const path = select.value;
+      if (path && (vault.getAbstractFileByPath(path)!==folders.get(path) ||
+          InsightIndex.isAttachment(path+"/",InsightIndex.attachmentFolder(vault))))
+        throw Error("保存位置已变化，请重新选择文件夹。");
+      return path ? path+"/" : "";
+    },
+    remember(file) { app.saveLocalStorage(key,file.path.substring(0,file.path.lastIndexOf("/"))); }
+  };
+}
+
+class JournalSystem extends Component {
+  constructor(plugin) {
+    super();
+    this.plugin = plugin;
+    this.app = plugin.app;
+    this.name = plugin.manifest?.name || "JotElm";
+    this.reportTitle = this.name+" 报表";
+    this.goals = [];
+    this.opening = new Map();
+    this.navs = new Map();
+    this.managers = new Set();
+    this.index = new InsightIndex(this.app);
+    this.today = checkinToday();
+    this.selectedDate = "";
+  }
+
+  onload() {
+    this.live = true;
+    const {plugin,app} = this;
+    const workspace = app.workspace;
+    this.ready = this.loadGoals();
+    this.pending = this.ready;
+    plugin.registerView(CHECKIN_REPORT,leaf => new CheckinReportView(leaf,this));
+    plugin.registerView(CHECKIN_SIDE,leaf => new CheckinSideView(leaf,this));
+    plugin.registerView(HISTORY_VIEW,leaf => new JournalHistory(leaf,this));
+    const command = (id,name,fn) => plugin.addCommand({id,name,callback:() => Promise.resolve().then(fn).catch(report)});
+    command("home","打开 "+this.reportTitle,() => this.report());
+    for (const [key,label] of REPORT_SECTIONS)
+      command("report-"+key,"查看"+label+"报表",() => this.report(key));
+    command("checkin","在右侧栏打卡",() => this.side("checkin"));
+    command("checkin-goals","管理打卡目标",() => this.manage());
+    command("quick-side","在右侧栏速记",() => this.side("quick"));
+    command("history","回顾速记与项目",() => this.history());
+    plugin.addRibbonIcon("chart-column",this.reportTitle,() => this.report().catch(report));
+    const invalidate = (file,oldPath) => {
+      // A folder rename can arrive without individual rename events for its children.
+      if (file.extension && file.extension.toLowerCase() !== "md" &&
+          !(typeof oldPath === "string" && /\.md$/i.test(oldPath))) return;
+      this.index.invalidate(file);
+      clearTimeout(this.reportTimer);
+      this.reportTimer = setTimeout(() => {
+        if (!this.live) return;
+        for (const leaf of workspace.getLeavesOfType(CHECKIN_REPORT)) {
+          if (!leaf.isDeferred && leaf.view?.section !== "checkin") leaf.view?.refresh?.();
+        }
+      },350);
+    };
+    for (const event of ["create","rename","modify","delete"]) this.registerEvent(app.vault.on(event,invalidate));
+    this.registerEvent(app.metadataCache.on("changed",invalidate));
+    if (Platform.isDesktopApp) {
+      const mount = () => {
+        if (this.navFrame) return;
+        this.navFrame = window.requestAnimationFrame(() => {
+          this.navFrame = 0;
+          if (this.live) this.mountNavigation();
+        });
+      };
+      workspace.onLayoutReady(() => { if (this.live) mount(); });
+      this.registerEvent(workspace.on("layout-change",mount));
+      this.registerEvent(workspace.on("active-leaf-change",mount));
+    }
+    this.registerInterval(window.setInterval(() => {
+      const today = checkinToday();
+      if (this.today !== today) {
+        if (this.selectedDate === today) this.selectedDate = "";
+        this.today = today;
+        this.refresh();
+      }
+    },30000));
+  }
+
+  onunload() {
+    this.live = false;
+    clearTimeout(this.reportTimer);
+    if (this.navFrame) window.cancelAnimationFrame(this.navFrame);
+    for (const nav of this.navs.values()) nav.root.remove();
+    this.navs.clear();
+    for (const modal of this.managers) modal.close();
+    this.menu?.hide();
+  }
+
+  async loadGoals() {
+    try {
+      const data = await this.plugin.loadData();
+      if (data != null && (typeof data !== "object" || Array.isArray(data))) throw Error("无法识别插件数据");
+      if (data?.checkins != null && data.checkins.version !== 1) throw Error("无法识别打卡数据版本");
+      const goals = data?.checkins == null ? [] : data.checkins.goals;
+      validateCheckins(goals);
+      assignMagnets(goals);
+      this.data = data || {};
+      this.goals = goals;
+    } catch (err) {
+      this.loadError = Error("打卡数据读取失败，已暂停写入以保留原文件。" + err.message);
+      report(this.loadError);
+    }
+    if (this.live) this.refresh();
+  }
+
+  // Queue mutations and publish only after the vault-local save succeeds.
+  change(mutator) {
+    const task = this.pending.then(async () => {
+      if (this.loadError) throw this.loadError;
+      if (!this.live) throw Error("请重新打开"+this.name);
+      const goals = JSON.parse(JSON.stringify(this.goals));
+      mutator(goals);
+      validateCheckins(goals);
+      const data = {...this.data,checkins:{...this.data.checkins,version:1,goals}};
+      await this.plugin.saveData(data);
+      this.data = data;
+      this.goals = goals;
+      if (this.live) this.refresh();
+    });
+    this.pending = task.catch(() => {});
+    return task;
+  }
+
+  toggle(id,date) {
+    return this.change(goals => {
+      const goal = goals.find(g => g.id === id);
+      if (!goal || !validCheckinDate(date) || date > checkinToday() || !checkinDue(goal,date))
+        throw Error("请在今天或之前的计划日打卡。");
+      const index = goal.checks.indexOf(date);
+      if (index >= 0) goal.checks.splice(index,1);
+      else { goal.checks.push(date); goal.checks.sort(); }
+    });
+  }
+
+  async markGoal(goal,date,view) {
+    if (date!==this.day()) this.selectDay(date,view);
+    if (goal.checks.includes(date) && !checkinDue(goal,date,undefined,false)) {
+      view.refresh();
+      const modal = new Modal(this.app);
+      modal.setTitle("取消这次打卡？");
+      modal.contentEl.createEl("p",{text:goal.name+" 在 "+date+" 已不属于计划，取消后无法再补打。"});
+      const buttons = modal.contentEl.createDiv({cls:"modal-button-container"});
+      button(buttons,"保留记录",() => modal.close());
+      button(buttons,"取消打卡",async () => {
+        await this.toggle(goal.id,date);
+        modal.close();
+      },{cls:"mod-warning"});
+      modal.open();
+      return;
+    }
+    try { await this.toggle(goal.id,date); }
+    catch (e) { view.refresh(); throw e; }
+  }
+
+  placeMagnets(date,moves) {
+    return this.change(goals => {
+      for (const [id,x,y] of moves) {
+        const goal = goals.find(g => g.id===id);
+        if (!goal || !validCheckinDate(date) || date>checkinToday() || !checkinDue(goal,date))
+          throw Error("请在目标的计划日内调整冰箱贴。");
+        if (![x,y].every(n => Number.isFinite(n) && n>=0 && n<=1)) throw Error("位置超出范围");
+        goal.magnetSpots = {...goal.magnetSpots,[date]:[+x.toFixed(4),+y.toFixed(4)]};
+      }
+    });
+  }
+
+  saveGoal(id,name,start,weekdays,magnet,cycle) {
+    return this.change(goals => {
+      const title = name.trim();
+      if (!title || title.length > 48 || /[\r\n]/.test(title)) throw Error("请填写 1 至 48 个字符的目标名称。");
+      if (goals.some(g => g.id !== id && g.name.toLocaleLowerCase() === title.toLocaleLowerCase()))
+        throw Error("已经有同名目标，请检查已归档目标或换个名称。");
+      const existing = id ? goals.find(g => g.id===id) : null;
+      if (id && (!existing || existing.archived)) throw Error("请先恢复目标再进行编辑。");
+      const today = checkinToday();
+      if (!existing && (!validCheckinDate(start) || start>today)) throw Error("首次打卡日请选今天或过去的日期。");
+      const rule = cycle===undefined ? existing?.cycle : cycle;
+      if (rule!=null && !validCheckinCycle(rule,existing?.start || start,existing ? today : start))
+        throw Error("请填写有效的周期起点，打卡和休息天数都应为正整数。");
+      const days = rule ? existing?.weekdays || CHECKIN_WEEK : CHECKIN_WEEK.filter(d => weekdays.includes(d));
+      if (!days.length) throw Error("请至少选择一个打卡日。");
+      const used = new Set(goals.filter(g => g.id!==id).map(g => g.magnet));
+      if (magnet && (used.has(magnet) || !magnetInfo(magnet))) throw Error("这枚冰箱贴已占用，请换一枚。");
+      const goal = existing || {id:stamp(),start,periods:[],archived:false,checks:[]};
+      goal.name = title;
+      goal.magnet = magnet || goal.magnet || chooseMagnet(title,used);
+      goal.weekdays = [...days];
+      if (rule) goal.cycle = {...rule};
+      else delete goal.cycle;
+      setSchedule(goal,existing ? today : start,days,goal.cycle);
+      if (!existing) goals.push(goal);
+    });
+  }
+
+  archive(id,archived) {
+    return this.change(goals => {
+      const goal = goals.find(g => g.id === id);
+      if (!goal) throw Error("目标已不存在。");
+      goal.archived = archived;
+      setSchedule(goal,checkinToday(),archived ? [] : goal.weekdays,archived ? null : goal.cycle);
+    });
+  }
+
+  deleteGoal(goal) {
+    // A queued edit or check-in may have changed the record since confirmation opened.
+    return this.change(goals => {
+      const index = goals.findIndex(g => g.id === goal.id);
+      if (index < 0) throw Error("目标已不存在。");
+      if (JSON.stringify(goals[index]) !== JSON.stringify(goal))
+        throw Error("目标或打卡记录有变动，请重新确认删除。");
+      goals.splice(index,1);
+    });
+  }
+
+  async writeDay(date) {
+    await this.pending;
+    if (this.loadError) throw this.loadError;
+    if (!validCheckinDate(date) || date > checkinToday() || !this.goals.some(g => checkinDue(g,date)))
+      throw Error("所选日期没有打卡计划。");
+    await this.plugin.serialize(async () => {
+      const file = await this.plugin.dayFile(date);
+      await this.app.vault.process(file,source => checkinSummary(source,date,this.goals));
+    });
+    new Notice("已更新 " + date + " 日记的「打卡记录」",2200);
+  }
+
+  async manage() {
+    await this.ready;
+    if (this.loadError) throw this.loadError;
+    new CheckinManager(this).open();
+  }
+  async addGoal() {
+    await this.ready;
+    if (this.loadError) throw this.loadError;
+    new CheckinEditor(this).open();
+  }
+
+  refresh() {
+    for (const type of [CHECKIN_REPORT,CHECKIN_SIDE]) {
+      for (const leaf of this.app.workspace.getLeavesOfType(type)) {
+        if (type===CHECKIN_REPORT && leaf.view?.section!=="checkin" && leaf.view?.today===this.today) continue;
+        if (!leaf.isDeferred && leaf.view?.refresh) leaf.view.refresh();
+      }
+    }
+    for (const modal of this.managers) modal.render();
+    this.updateNavigation();
+  }
+
+  async openView(type) {
+    await this.ready;
+    if (this.opening.has(type)) return this.opening.get(type);
+    const operation = (async () => {
+      const ws = this.app.workspace;
+      const side = type === CHECKIN_SIDE;
+      if (!side) this.plugin.folderBrowser?.collapse();
+      const target = side ? ws.rightSplit : ws.rootSplit;
+      let leaf = ws.getLeavesOfType(type).find(l => l.getRoot() === target);
+      if (!leaf) {
+        leaf = side ? ws.getRightLeaf(false) : ws.getLeaf("tab");
+        if (!leaf) throw Error("无法新建视图，请检查工作区布局。");
+        await leaf.setViewState({type,active:true});
+      }
+      if (side && ws.rightSplit.collapsed) ws.rightSplit.expand();
+      await ws.revealLeaf(leaf);
+      return leaf;
+    })();
+    this.opening.set(type,operation);
+    try { return await operation; }
+    finally { this.opening.delete(type); }
+  }
+
+  async report(section) {
+    const leaf = await this.openView(CHECKIN_REPORT);
+    if (section) leaf.view.switchSection?.(section);
+    this.app.workspace.setActiveLeaf(leaf,{focus:true});
+  }
+  day() {
+    return this.selectedDate || checkinToday();
+  }
+  selectDay(date,origin) {
+    const today = checkinToday();
+    if (!validCheckinDate(date) || (date > today && date > checkinPlanEnd(today))) return;
+    // Navigation is independent of the cutoff for recording completions.
+    this.selectedDate = date === today ? "" : date;
+    for (const type of [CHECKIN_REPORT,CHECKIN_SIDE]) {
+      for (const leaf of this.app.workspace.getLeavesOfType(type)) {
+        if (!leaf.isDeferred && leaf.view !== origin) leaf.view?.onDayChanged?.(date);
+      }
+    }
+  }
+  async side(tab,date = checkinToday()) {
+    const leaf = await this.openView(CHECKIN_SIDE);
+    if (tab === "checkin") this.selectDay(date,leaf.view);
+    leaf.view.showTab?.(tab,tab === "checkin" ? date : undefined);
+  }
+  async history() {
+    const leaf = await this.openView(HISTORY_VIEW);
+    this.app.workspace.setActiveLeaf(leaf,{focus:true});
+  }
+  mountNavigation() {
+    const explorer = this.app.workspace.containerEl;
+    const trees = new Set(explorer.querySelectorAll('.workspace-leaf-content[data-type="file-explorer"] .nav-files-container'));
+    for (const [tree,nav] of this.navs) {
+      if (!trees.has(tree)) { nav.root.remove(); this.navs.delete(tree); }
+    }
+    for (const tree of trees) {
+      const existing = this.navs.get(tree);
+      if (existing) {
+        if (tree.previousElementSibling !== existing.root) tree.before(existing.root);
+        continue;
+      }
+      const root = tree.ownerDocument.createElement("nav");
+      root.className = "sj-system-nav";
+      root.setAttr("aria-label",this.name);
+      const top = root.createDiv({cls:"sj-sys-top"});
+      const reports = button(top,this.reportTitle,() => this.report(),{cls:"sj-sys-row",icon:"chart-column"});
+      button(top,this.name+" 菜单",event => this.navigationMenu(event),{cls:"sj-sys-icon",icon:"ellipsis",iconOnly:true});
+      tree.before(root);
+      this.navs.set(tree,{root,reports});
+    }
+    this.updateNavigation();
+  }
+
+  updateNavigation() {
+    if (!this.navs.size) return;
+    const selected = this.app.workspace.getMostRecentLeaf(this.app.workspace.rootSplit)?.view?.getViewType() === CHECKIN_REPORT;
+    for (const {reports} of this.navs.values()) {
+      reports.setAttr("aria-current",String(selected));
+    }
+  }
+
+  navigationMenu(event) {
+    this.menu?.hide();
+    const menu = this.menu = new Menu();
+    const add = (name,icon,run) => menu.addItem(item => item.setTitle(name).setIcon(icon)
+      .onClick(() => Promise.resolve().then(run).catch(report)));
+    for (const [key,label,icon] of REPORT_SECTIONS) add(label+"报表",icon,() => this.report(key));
+    menu.addSeparator();
+    add("管理打卡目标","settings-2",() => this.manage());
+    menu.addSeparator();
+    add("在右侧栏速记","square-pen",() => this.side("quick"));
+    add("速记回顾","history",() => this.history());
+    add("速记小窗","picture-in-picture-2",() => this.plugin.openFloat());
+    add("今日日记","calendar-days",async () => {
+      const file = await this.plugin.dayFile(checkinToday());
+      await this.app.workspace.getLeaf("tab").openFile(file);
+    });
+    menu.showAtMouseEvent(event);
+  }
+}
+
+function checkinFrequency(days,cycle) {
+  if (cycle) return "打卡 "+cycle.active+" 天，休息 "+cycle.rest+" 天";
+  if (days.length === 7) return "每天";
+  if (days.join() === "1,2,3,4,5") return "工作日";
+  if (days.join() === "6,7") return "周末";
+  return "周" + days.map(d => "一二三四五六日"[d-1]).join("、");
+}
+
+class CheckinManager extends Modal {
+  constructor(system) { super(system.app); this.system = system; }
+  onOpen() {
+    this.setTitle("管理打卡目标");
+    this.modalEl.addClass("sj-goal-modal");
+    this.system.managers.add(this);
+    this.render();
+  }
+  render() {
+    const el = this.contentEl;
+    const scroll = el.scrollTop;
+    el.empty();
+    const goals = this.system.goals;
+    const heading = el.createDiv({cls:"sj-goal-head"});
+    heading.createSpan({text:"归档会停止计划，已有记录仍会计入报表。"});
+    button(heading,"新建目标",() => this.system.addGoal(),{cls:"mod-cta"});
+    if (!goals.length) el.createDiv({cls:"sj-goal-empty",text:"还没有目标，可以先从一件每天都想做的小事开始。"});
+    for (const archived of [false,true]) {
+      const list = goals.filter(g => g.archived === archived);
+      if (!list.length) continue;
+      el.createDiv({cls:"sj-goal-title",text:(archived ? "已归档" : "使用中") + " · " + list.length});
+      for (const goal of list) {
+        const row = el.createDiv({cls:"sj-goal-row"});
+        magnetIcon(row,goal.magnet);
+        const label = row.createDiv();
+        label.createEl("strong",{text:goal.name});
+        label.createDiv({text:checkinFrequency(goal.weekdays,goal.cycle)+" · "+(goal.cycle?.anchor || goal.start)+" 起 · 已打卡 "+goal.checks.length+" 次"});
+        const actions = row.createSpan({cls:"sj-goal-actions"});
+        if (!archived) button(actions,"编辑",() => new CheckinEditor(this.system,goal).open());
+        button(actions,archived ? "恢复" : "归档",() => this.system.archive(goal.id,!archived));
+        const remove = button(actions,"删除",() => this.confirmDelete(goal),{cls:"sj-goal-delete"});
+        remove.setAttr("aria-label","删除目标「"+goal.name+"」");
+      }
+    }
+    el.scrollTop = scroll;
+  }
+  confirmDelete(goal) {
+    const dialog = this.confirmation = new Modal(this.app);
+    dialog.setTitle("删除打卡目标？");
+    const target = dialog.contentEl.createDiv({cls:"sj-goal-target"});
+    magnetIcon(target,goal.magnet);
+    target.createEl("strong",{text:goal.name});
+    const count = goal.checks.length;
+    dialog.contentEl.createEl("p",{text:count
+      ? "将永久删除这个目标和 "+count+" 条打卡记录，报表会重新统计。已写入日记的内容会保留。"
+      : "这个目标还没有打卡记录。删除后无法恢复，已写入日记的内容会保留。"});
+    const foot = dialog.contentEl.createDiv({cls:"modal-button-container"});
+    const cancel = button(foot,"取消",() => dialog.close());
+    button(foot,"永久删除",async () => {
+      cancel.disabled = true;
+      try {
+        await this.system.deleteGoal(goal);
+        new Notice("已删除目标「"+goal.name+"」",2200);
+      } finally {
+        dialog.close();
+      }
+    },{cls:"mod-warning"});
+    dialog.onClose = () => { this.confirmation = null; };
+    dialog.open();
+    cancel.focus();
+  }
+  onClose() {
+    this.confirmation?.close();
+    this.system.managers.delete(this);
+    this.contentEl.empty();
+  }
+}
+
+function checkinSchedulePicker(form,goal,today) {
+  const modeBar = form.createDiv({cls:"sj-goal-head sj-repeat-mode"});
+  modeBar.createSpan({text:"重复方式"});
+  const tabs = modeBar.createDiv({cls:"sj-repeat-tabs",attr:{role:"group","aria-label":"重复方式"}});
+  const byWeek = button(tabs,"按周重复",()=>selectMode(false));
+  const byCycle = button(tabs,"按天循环",()=>selectMode(true));
+  const dateLabel = form.createEl("label");
+  const caption = dateLabel.createSpan();
+  const start = dateLabel.createEl("input",{attr:{type:"date",min:goal?.start || "1900-01-01",max:today,required:"true"}});
+  start.value = goal?.start || today;
+  let anchor = goal?.cycle?.anchor || today;
+  let cycling = !!goal?.cycle;
+  const weekly = form.createDiv({cls:"sj-repeat-week"});
+  const heading = weekly.createDiv({cls:"sj-goal-head"});
+  heading.createSpan({text:"每周打卡日"});
+  const presets = heading.createDiv({cls:"sj-goal-picks"});
+  const group = weekly.createDiv({cls:"sj-goal-week",attr:{role:"group","aria-label":"每周打卡日"}});
+  const days = new Set(goal?.weekdays || CHECKIN_WEEK);
+  const drawWeek = () => CHECKIN_WEEK.forEach(day => group.children[day-1].setAttr("aria-pressed",String(days.has(day))));
+  for (const day of CHECKIN_WEEK) {
+    button(group,"一二三四五六日"[day-1],() => {
+      if (days.has(day)) days.delete(day); else days.add(day);
+      drawWeek();
+    });
+  }
+  for (const preset of [CHECKIN_WEEK,CHECKIN_WEEK.slice(0,5),[6,7]]) {
+    button(presets,checkinFrequency(preset),() => {
+      days.clear();
+      preset.forEach(day => days.add(day));
+      drawWeek();
+    });
+  }
+  drawWeek();
+
+  const cycleBox = form.createDiv({cls:"sj-repeat-cycle"});
+  const fields = cycleBox.createDiv({cls:"sj-cycle-fields"});
+  const numberField = (label,initial) => {
+    const field = fields.createEl("label");
+    field.createSpan({text:label});
+    const input = field.createEl("input",{attr:{type:"number",step:"1",min:"1",required:"true","aria-label":label+"天数"}});
+    input.value = String(initial);
+    field.createSpan({text:"天"});
+    return input;
+  };
+  const active = numberField("连续打卡",goal?.cycle?.active ?? 2);
+  const rest = numberField("休息",goal?.cycle?.rest ?? 1);
+  const readCycle = () => ({active:Number(active.value),rest:Number(rest.value),anchor:start.value});
+  if (goal) button(fields.createDiv({cls:"sj-goal-picks"}),"从今天开始",()=>{ start.value=today; preview(); });
+  const calendar = cycleBox.createDiv({cls:"sj-cycle-preview"});
+  function preview() {
+    calendar.empty();
+    if (!cycling) return;
+    const rule = readCycle();
+    if (!validCheckinCycle(rule,goal?.start || start.value,today)) {
+      calendar.createDiv({cls:"sj-goal-note",text:"请选择有效日期，天数请填大于 0 的整数。"});
+      return;
+    }
+    const previewDays = Math.min(14, Number(checkinPlanEnd(today).slice(8)) - Number(today.slice(8)) + 1);
+    const line = calendar.createDiv({cls:"sj-cycle-caption"});
+    line.createEl("strong",{text:previewDays < 14 ? "本月剩余安排" : "未来 14 天"});
+    line.createSpan({text:"每 "+(rule.active+rule.rest)+" 天循环"});
+    const grid = calendar.createDiv({cls:"sj-cycle-days"});
+    for (let i=0;i<previewDays;i++) {
+      const date = habitShift(today,i);
+      const due = cycleOffset(rule,date)<rule.active;
+      const day = i===0 ? "今天" : Number(date.slice(5,7))+"/"+Number(date.slice(8));
+      const title = date+" 周"+"日一二三四五六"[new Date(date).getUTCDay()]+" · "+(due?"打卡":"休息");
+      const cell = grid.createDiv({cls:due ? "is-due" : "is-rest",attr:{title,"aria-label":title}});
+      cell.createSpan({text:day});
+      cell.createEl("b",{text:due ? "打卡" : "休"});
+    }
+  }
+  const note = form.createDiv({cls:"sj-goal-note"});
+  function selectMode(useCycle) {
+    if (goal && cycling && !useCycle) anchor=start.value;
+    if (goal && cycling!==useCycle) start.value=useCycle ? anchor : goal.start;
+    cycling=useCycle;
+    byWeek.setAttr("aria-pressed",String(!cycling));
+    byCycle.setAttr("aria-pressed",String(cycling));
+    weekly.hidden=cycling;
+    cycleBox.hidden=!cycling;
+    active.disabled=rest.disabled=!cycling;
+    start.disabled=!!goal && !cycling;
+    caption.setText(cycling ? "周期起点（第一天打卡）" : "开始日期");
+    note.setText(goal ? "修改从今天起生效，以前的计划和打卡记录保留。" :
+      cycling ? "从起点连续排期，跨周不重置。休息日不计入完成率。" : "从开始日期算起，每个计划日打卡一次。过去的计划日可以补打卡。");
+    preview();
+  }
+  start.oninput=active.oninput=rest.oninput=preview;
+  selectMode(cycling);
+  return () => ({start:goal?.start || start.value,weekdays:[...days],cycle:cycling ? readCycle() : null});
+}
+
+class CheckinEditor extends Modal {
+  constructor(system,goal) {
+    super(system.app);
+    this.system = system;
+    this.goal = goal;
+  }
+  onOpen() {
+    const goal = this.goal;
+    const today = checkinToday();
+    this.setTitle(goal ? "编辑打卡目标" : "新建打卡目标");
+    this.modalEl.addClass("sj-goal-modal");
+    const form = this.contentEl.createEl("form",{cls:"sj-goal-form"});
+    const name = form.createEl("label",{text:"目标名称"}).createEl("input",{
+      type:"text",attr:{placeholder:"例如 阅读 20 分钟",maxlength:"48",required:"true"}
+    });
+    name.value = goal?.name || "";
+    const magnet = magnetPicker(form,name,this.system.goals,goal);
+    const schedule = checkinSchedulePicker(form,goal,today);
+    const foot = form.createDiv({cls:"modal-button-container"});
+    button(foot,"取消",() => this.close());
+    const submit = foot.createEl("button",{cls:"mod-cta",text:goal ? "保存修改" : "创建目标",attr:{type:"submit"}});
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      try {
+        const {start,weekdays,cycle} = schedule();
+        await this.system.saveGoal(goal?.id,name.value,start,weekdays,magnet(),cycle);
+        this.close();
+      } catch (e) { report(e); submit.disabled = false; }
+    };
+    name.focus();
+    name.select();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+
+const MAGNET_ART = [
+  ["english","英语","<path fill='#3372d9' d='M3 13Q3 5 11 5H29Q37 5 37 13V23Q37 31 29 31H19L11 36Q9 37 9 35L10 31Q3 30 3 23Z'/><path fill='#398ef8' stroke='none' d='M4 13Q4 6 11 6H29Q36 6 36 13V21Q36 28 29 28H11Q4 28 4 21Z'/><path stroke='#9ce8ff' stroke-width='2.1' d='M6.8 11.5Q7.8 8 12 8H19'/><path stroke='#fffdf3' stroke-width='3.5' d='M17 12.3H10V24.4H17M10.4 18.3H16M22 24.4V12.3L30 24.4V12.3'/><path fill='#ffdf5d' d='M32 2.6L33.3 6L37 7.4L33.3 8.8L32 12.4L30.6 8.8L27 7.4L30.6 6Z' stroke-width='1.1'/>"],
+  ["vocab","背单词","<rect x='5' y='5.5' width='23.5' height='27' rx='3.8' fill='#45bdba' transform='rotate(-11 17 19)'/><path d='M7.4 10L14 8.6' stroke='#a0fcde' stroke-width='2.1'/><g transform='rotate(9 23 21)'><rect x='11.5' y='6.5' width='23.5' height='29' rx='4' fill='#ffb43d'/><rect x='12.4' y='7.4' width='21.7' height='24.8' rx='3.2' fill='#ffe98d' stroke='none'/><path d='M16 11H22' stroke='#ffffea' stroke-width='2.2'/><path d='M16.8 27.7L22.3 13.8Q23.1 11.7 24 13.8L29.4 27.7M19.2 22.7H27' stroke='#904034' stroke-width='3.35'/><path d='M26 6.5V14.5L29 12.5L32 14.5V6.5Z' fill='#ff7d74' stroke-width='1.2'/></g>"],
+  ["listening","练听力","<path fill='#9185f3' d='M3.7 22V19C3.7-2 36.3-2 36.3 19V22H31V19C31 5 9 5 9 19V22Z'/><path stroke='#eeeaff' stroke-width='2.2' d='M8.8 12.3Q12 6.5 20 6.5'/><rect x='2.8' y='19' width='9.7' height='14.3' rx='4.4' fill='#a592ff'/><rect x='27.5' y='19' width='9.7' height='14.3' rx='4.4' fill='#a592ff'/><rect x='8' y='17.2' width='6.3' height='18' rx='3.1' fill='#fb99c2'/><rect x='25.7' y='17.2' width='6.3' height='18' rx='3.1' fill='#fb99c2'/><path stroke='#fff2ea' d='M10.8 20V24M28.7 20V24'/><path d='M21 26.5V15.5L25 17.9' stroke-width='2.6'/><ellipse cx='19.2' cy='27' rx='3.2' ry='2.7' fill='#ffdf59' stroke-width='1.3' transform='rotate(-16 19.2 27)'/>"],
+  ["speaking","练口语","<path d='M20 28V36M13.2 36H26.8' stroke-width='3.1'/><path d='M7.5 18V20C7.5 34 32.5 34 32.5 20V18' stroke-width='2.5'/><rect x='11' y='3' width='18' height='23' rx='9' fill='#ff836f'/><path fill='#ffb25f' stroke='none' d='M12 12V14H28V12C28 1.2 12 1.2 12 12Z'/><path d='M15 9Q16.4 6.1 20 6.1' stroke='#ffefd0' stroke-width='2.25'/><path d='M11 12H15M11 15H14M29 12H25M29 15H26' stroke-width='1.6'/><g transform='translate(20 19) scale(0.79)'><g stroke='none'><ellipse fill='#ff9990' cx='-6.5' cy='1.8' rx='1.9' ry='1.2'/><ellipse fill='#ff9990' cx='6.5' cy='1.8' rx='1.9' ry='1.2'/><ellipse fill='#493234' cx='-4.5' cy='0' rx='1.3' ry='1.6'/><ellipse fill='#493234' cx='4.5' cy='0' rx='1.3' ry='1.6'/></g><path stroke='#493234' d='M-1.8 1Q0 3.7 1.8 1'/></g><path d='M3.2 6L5.6 8.7M2.8 13L5 13.1M36.8 6L34.4 8.7M37.2 13L35 13.1' stroke='#f38e33' stroke-width='2.1'/>"],
+  ["course","上课","<path fill='#ffe9ad' d='M8 19V25.2C8 38.5 32 38.5 32 25.2V19Z'/><path fill='#444a82' d='M8 15V24Q20 20 32 24V15Z'/><path fill='#6475c8' d='M3 12Q1.4 11 3 10.2L18.7 4.2Q20 3.6 21.4 4.2L37 10.2Q38.4 11.1 37 12L21.3 18.8Q20 19.4 18.7 18.8Z'/><path stroke='#b7c9ff' stroke-width='1.9' d='M9 10.8L18.7 7'/><path d='M20 11.2L34.5 14V21' stroke='#ffe374' stroke-width='1.9'/><ellipse fill='#ffcf4d' cx='20' cy='11' rx='2.4' ry='1.8' stroke-width='1.2'/><path fill='#ffc338' d='M33 22Q34.8 18.5 36.4 22L37.5 28H31.8Z' stroke-width='1.35'/><g transform='translate(20 27.3) scale(1.02)'><g stroke='none'><ellipse fill='#ff9990' cx='-6.5' cy='1.8' rx='1.9' ry='1.2'/><ellipse fill='#ff9990' cx='6.5' cy='1.8' rx='1.9' ry='1.2'/><ellipse fill='#493234' cx='-4.5' cy='0' rx='1.3' ry='1.6'/><ellipse fill='#493234' cx='4.5' cy='0' rx='1.3' ry='1.6'/></g><path stroke='#493234' d='M-1.8 1Q0 3.7 1.8 1'/></g>"],
+  ["focus","专注","<path fill='#ff6457' d='M4 22.4C4 13 11 8 20 8S36 13 36 22.4C36 32 29.6 36 20 36S4 32 4 22.4Z'/><path fill='#78c953' d='M18 7Q17.4 4.7 19.3 2.8L22.5 3.7L21.4 7Q27 4 31 8L24 10Q27 11.8 27.6 14Q22 14 19.5 11Q16 14 12.7 13.7L15 10Q11.4 10.5 9 8Q13 5 18 7Z'/><path d='M7.1 19Q7.8 16.1 10.4 14.7' stroke='#ffc2a7' stroke-width='2.5'/><g transform='translate(20 19.2) scale(1.08)'><g stroke='none'><ellipse fill='#ff9990' cx='-6.5' cy='1.8' rx='1.9' ry='1.2'/><ellipse fill='#ff9990' cx='6.5' cy='1.8' rx='1.9' ry='1.2'/><ellipse fill='#493234' cx='-4.5' cy='0' rx='1.3' ry='1.6'/><ellipse fill='#493234' cx='4.5' cy='0' rx='1.3' ry='1.6'/></g><path stroke='#493234' d='M-1.8 1Q0 3.7 1.8 1'/></g><path d='M4.4 23.5Q20 27.8 35.6 23.5L34 29.1Q20 34 6 29.1Z' fill='#fff5d8' stroke-width='1.45'/><path d='M9 25V27M14 25.9V28.4M26 25.9V28.4M31 25V27' stroke-width='1.4'/><path d='M17.3 25.5L20 29L22.7 25.5Z' fill='#e94131' stroke-width='1.2'/>"],
+  ["code","编程","<rect x='5.2' y='5.3' width='29.6' height='24.7' rx='3.5' fill='#829bd9'/><rect x='8' y='8' width='24' height='19' rx='1.8' fill='#2e3554' stroke-width='1.3'/><path d='M15 13.5L10.8 17.5L15 21.5M25 13.5L29.2 17.5L25 21.5' stroke='#77f6bb' stroke-width='2.65'/><path d='M22 11.5L18 23.5' stroke='#ffe66b' stroke-width='2.55'/><path fill='#d2e4ff' d='M3.5 30H36.5Q38.7 30 36.9 32.3L35 34.2Q34.2 35 32 35H8Q5.8 35 5 34.2L3.1 32.3Q1.3 30 3.5 30Z'/><path d='M16.5 30.8H23.5' stroke='#768ed0' stroke-width='2'/>"],
+  ["review","复习","<g transform='rotate(-6 20 20)'><rect x='6' y='5.5' width='28' height='31' rx='4' fill='#51c7bc'/><rect x='9' y='9.5' width='22' height='24.2' rx='1.9' fill='#fff9df' stroke-width='1.2'/><path d='M14 11Q12.5 11 12.5 9.5V7Q12.5 5.6 14 5.6H16.6C16.6 1 23.4 1 23.4 5.6H26Q27.5 5.6 27.5 7V9.5Q27.5 11 26 11Z' fill='#ffbd44'/><path d='M16 8H21.5' stroke='#fff9d6' stroke-width='1.65'/><path d='M12 16.2L14.1 18.3L17.5 14.1M12 23.1L14.1 25.2L17.5 21M12 30L14.1 32.1L17.5 27.9' stroke='#299c70' stroke-width='2.35'/><path d='M21 16H28M21 23H27M21 30H26' stroke='#82685a' stroke-width='2.1'/></g>"],
+  ["draw","画画","<path fill='#ffce74' fill-rule='evenodd' d='M20.7 5C10.5 5 3 12.5 3 21.4C3 34 15 38 22.3 35.9C26.1 34.9 25.1 31.5 25 29.2C24.9 26 28.5 26.4 31.7 25.9C39.7 24.7 36.1 5 20.7 5ZM12.3 25.5C15.7 24.7 17.8 30.4 14.4 31.3C10.7 32.4 8.9 26.4 12.3 25.5Z'/><g stroke-width='1.1'><circle cx='9.3' cy='18.8' r='3' fill='#f56059'/><circle cx='15.8' cy='12.3' r='3' fill='#69ce80'/><circle cx='24' cy='11.8' r='3' fill='#508dfa'/><circle cx='29.4' cy='18.8' r='2.8' fill='#ca73f1'/></g><path d='M21 24.5L33.3 4.4Q35.2 1.8 36.9 3.3Q38.6 4.4 36.5 7.1L24.6 26.8Z' fill='#de7448'/><path d='M21.5 21.3L26.2 24.4L23.3 28.8L18.7 26Z' fill='#d3e8ff' stroke-width='1.35'/><path d='M19.5 25.5Q15.4 26.5 16 31.3L14.4 34Q24.4 34 23 28Z' fill='#648efb'/>"],
+  ["diary","写日记","<rect x='4.5' y='4.5' width='25.6' height='31.5' rx='4.2' fill='#9c79cf'/><rect x='5.5' y='30.2' width='24' height='4.7' rx='2.3' fill='#ffefcc' stroke-width='1.15'/><path fill='#d3afff' d='M8.8 4.5H27.2Q30.1 4.5 30.1 7.5V29.6H8.4Q6 29.6 4.5 31.8V9Q4.5 4.5 8.8 4.5Z'/><path d='M9.8 5V29.1' stroke='#8054af'/><path d='M14 8H22.8' stroke='#fff4fb' stroke-width='2.3'/><path d='M19.4 15C15 10.2 9.4 17.2 19.4 23C29.4 17.2 23.8 10.2 19.4 15Z' fill='#fa7898' stroke-width='1.4'/><path d='M12.3 30.5V37L15.1 35.3L17.9 37V30.5Z' fill='#fa7898' stroke-width='1.2'/><g transform='rotate(16 31 20)'><rect x='28' y='7' width='6' height='20' rx='2' fill='#ffbf49'/><rect x='28' y='5.5' width='6' height='5' rx='1.6' fill='#ff8178' stroke-width='1.4'/><path fill='#fff6cd' d='M28 26H34L31 32Z' stroke-width='1.5'/><path d='M30.1 13V21.8' stroke='#fff8c8' stroke-width='1.45'/></g>"],
+  ["gym","健身","<path fill='#7474bc' d='M6 18C3 6 8 3 20 3S37 6 34 18L30 25L24 20L28 14Q31 7.6 20 8.2T12 14L16 20L10 25Z'/><path fill='none' d='M9 11Q8.5 6 16 5.9' stroke='#b8ceff' stroke-width='2.1'/><path fill='#ff9050' d='M10 36Q3 30 6 22Q9 14 20 14T34 22Q37 30 30 36Z'/><path fill='#f46d48' d='M7 28Q20 37 33 28Q32 32 29.5 35H10.5Q8 32.5 7 28Z' stroke='none'/><path fill='none' d='M10 22Q11 19 15 18' stroke='#ffecaa' stroke-width='2.5'/><g transform='translate(20 24)'><ellipse cx='-6.5' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='6.5' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='-5' cy='0' rx='1.4' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='5' cy='0' rx='1.4' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M-1.9 1.5q1.9 2.8 3.8 0' stroke='#492f31' stroke-width='1.55'/></g>"],
+  ["run","跑步","<rect x='18.2' y='5' width='5' height='6' rx='1' fill='#88a8bc' stroke='#624238'/><rect x='15.5' y='2.5' width='10.5' height='4.5' rx='1.5' fill='#ff945a' stroke='#624238'/><path fill='#ffd254' d='M26 12L31 6L35.5 10L31 15Z'/><path fill='none' d='M3 15H10M2.5 21H8M4 27H9' stroke='#624238' stroke-width='2.4'/><circle cx='21.5' cy='22.5' r='14.7' fill='#3dc49b' stroke='#624238'/><circle cx='21.5' cy='22.5' r='10.9' fill='#fffadf' stroke='#624238'/><path fill='#ffc150' d='M21.5 22.5V12.6Q28 12.5 31 20Z' stroke='none'/><path fill='none' d='M21.5 13.9v1M21.5 30v1M12.7 22.5h1.3M29 22.5h1.3' stroke='#624238' stroke-width='1.6'/><path fill='none' d='M16 20L21.5 22.5L27 16.8' stroke='#624238' stroke-width='2.5'/><circle cx='21.5' cy='22.5' r='1.4' fill='#ff664a' stroke='none'/><path fill='none' d='M12 13.6Q14 11.2 17.2 10.7' stroke='#a5ffe2' stroke-width='1.8'/>"],
+  ["cycling","骑行","<circle cx='10' cy='25.6' r='7.8' fill='#87cded' stroke='#624238'/><circle cx='10' cy='25.6' r='5.1' fill='#fff9e9' stroke='none'/><path fill='none' d='M4.8 21.3l1.4-1.2' stroke='#fff' stroke-width='1.4'/><circle cx='30' cy='25.6' r='7.8' fill='#87cded' stroke='#624238'/><circle cx='30' cy='25.6' r='5.1' fill='#fff9e9' stroke='none'/><path fill='none' d='M24.8 21.3l1.4-1.2' stroke='#fff' stroke-width='1.4'/><path fill='none' d='M10 25.6L15.5 14.9L25 14.5L18.6 25.6ZM14 10.5L18.6 25.6M30 25.6L23.3 8L28 6.8' stroke='#624238' stroke-width='3.8'/><path fill='none' d='M10 25.6L15.5 14.9L25 14.5L18.6 25.6ZM14 10.5L18.6 25.6M30 25.6L23.3 8L28 6.8' stroke='#ff754e' stroke-width='1.85'/><path fill='none' d='M10.5 10H16.5M28 6.9Q30 6 30 9' stroke='#624238' stroke-width='3.3'/><path fill='none' d='M18.6 25.6L17 29.5H15.5' stroke='#624238' stroke-width='1.95'/><circle cx='18.6' cy='25.6' r='2.25' fill='#ffe07d' stroke='#624238'/><circle cx='10' cy='25.6' r='1.2' fill='#624238' stroke='none'/><circle cx='30' cy='25.6' r='1.2' fill='#624238' stroke='none'/>"],
+  ["swim","游泳","<path fill='#3995d9' d='M4 17C4 9 6 5 13 5H27Q36 5 36 17L32 16Q32 9 26.5 9H13.5Q8 9 8 16ZM16 18Q20 14 24 18V14Q20 11 16 14Z'/><path fill='#ffb145' d='M4.5 14Q6 10 12 11L16 12Q20 13 18 18L16 22Q14 25 9 24Q3 23 3.4 18Z'/><path fill='#40bcf5' d='M6.3 16.5Q7 12 13.5 14.5Q17.2 15 14 20Q12.8 22.3 8 20.5Q6 19.8 6.3 16.5Z' stroke='#624238'/><path fill='none' d='M8.8 17.7L10.8 15.8' stroke='#fff' stroke-width='1.4'/><g transform='translate(40 0) scale(-1 1)'><path fill='#ffb145' d='M4.5 14Q6 10 12 11L16 12Q20 13 18 18L16 22Q14 25 9 24Q3 23 3.4 18Z'/><path fill='#40bcf5' d='M6.3 16.5Q7 12 13.5 14.5Q17.2 15 14 20Q12.8 22.3 8 20.5Q6 19.8 6.3 16.5Z' stroke='#624238'/><path fill='none' d='M8.8 17.7L10.8 15.8' stroke='#fff' stroke-width='1.4'/></g><path fill='#59d7f0' d='M3 27Q7 31 11.5 27Q16 31 20 27Q24.5 31 28.5 27Q33 31 37 27V33Q33 37 28.5 33Q24.5 37 20 33Q16 37 11.5 33Q7 37 3 33Z' stroke='#2874ab' stroke-width='1.6'/>"],
+  ["yoga","瑜伽","<g transform='rotate(-16 20 20)'><path fill='#b690f6' d='M4 20V14Q5 8 12 8H26Q34 8 35 16L35 24Q35 31 29 31H11Q4 30 4 23Z'/><path fill='#9468d0' d='M5 22Q5 30 11 30H28L32 24Z' stroke='none'/><path fill='none' d='M8 14Q9 11 14 11H23' stroke='#ead6ff' stroke-width='2.5'/><ellipse cx='29' cy='20' rx='6.8' ry='11' fill='#e5c2ff' stroke='#624238'/><path fill='none' d='M29 30.8Q22 30 22.5 20Q22.5 11 28.8 12Q33 13 33 20Q33 27.8 29 27Q25.5 26 25.8 20Q25.8 15.8 28.5 16.5Q30.4 17 30 21.7' stroke='#704783' stroke-width='1.5'/><path fill='#67dcba' d='M17 8H22.5Q16 15 21 31H15.3Q11 17 17 8Z'/><path fill='#b490f4' d='M3 25H16Q16 28 20 31H30L5 31Q2 31 3 25Z'/><path fill='none' d='M5 27.7H13' stroke='#e9c8ff' stroke-width='1.7'/></g>"],
+  ["meditate","冥想","<path fill='#b07ee4' d='M19 32Q3 30 3 15Q17 14 19 32Z'/><path fill='#fc95d2' d='M19 30Q5 25 9 8Q19 10 19 30Z'/><g transform='translate(40 0) scale(-1 1)'><path fill='#b07ee4' d='M19 32Q3 30 3 15Q17 14 19 32Z'/><path fill='#fc95d2' d='M19 30Q5 25 9 8Q19 10 19 30Z'/></g><path fill='#ffbbe2' d='M20 31Q5 23 20 3Q35 23 20 31Z'/><path fill='none' d='M16 14Q17 10.5 19 9' stroke='#ffedf9' stroke-width='2.2'/><path fill='#ed78b4' d='M20 31Q12 22 3 23Q8 36 20 31Z'/><g transform='translate(40 0) scale(-1 1)'><path fill='#ed78b4' d='M20 31Q12 22 3 23Q8 36 20 31Z'/></g><path fill='#69d6c1' d='M4 33Q12 31 20 33T36 33Q32 38 20 35T4 33Z' stroke='#457e79' stroke-width='1.3'/><g transform='translate(20 19)'><ellipse cx='-4.9' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='4.9' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><path fill='none' d='M-5.1 0q1.7 2.6 3.4 0M1.7 0q1.7 2.6 3.4 0' stroke='#492f31' stroke-width='1.6'/><path fill='none' d='M-1.9 1.5q1.9 2.8 3.8 0' stroke='#492f31' stroke-width='1.55'/></g>"],
+  ["steps","走路","<g transform='translate(2 8) scale(.94 .94)'><path fill='#4bdfca' d='M6 22Q0 12 5 9Q11 6 14 13Q16 16 12 20Q10 23 12 26Q13 31 9 31Q4.5 31 5.5 26Z'/><circle cx='13.2' cy='5.5' r='2.7' fill='#4bdfca' stroke='#624238'/><circle cx='7.8' cy='4.7' r='1.7' fill='#4bdfca' stroke='#624238'/><circle cx='3.3' cy='6.5' r='1.5' fill='#4bdfca' stroke='#624238'/><path fill='none' d='M6 16Q5 13 8 12' stroke='#cafff4' stroke-width='1.9'/></g><g transform='translate(38.5 .4) scale(-.96 .96)'><path fill='#ff9b63' d='M6 22Q0 12 5 9Q11 6 14 13Q16 16 12 20Q10 23 12 26Q13 31 9 31Q4.5 31 5.5 26Z'/><circle cx='13.2' cy='5.5' r='2.7' fill='#ff9b63' stroke='#624238'/><circle cx='7.8' cy='4.7' r='1.7' fill='#ff9b63' stroke='#624238'/><circle cx='3.3' cy='6.5' r='1.5' fill='#ff9b63' stroke='#624238'/><path fill='none' d='M6 16Q5 13 8 12' stroke='#ffe4af' stroke-width='1.9'/></g>"],
+  ["sleep","早睡","<g transform='rotate(-8 20 23)'><path fill='#aca8fc' d='M4 18Q1 9 10 12Q21 9 30 12Q38 9 35 17Q37 22 35 29Q39 38 30 35Q20 38 10 35Q1 38 4 30Q2 23 4 18Z'/><path fill='#fff6da' d='M8 16Q20 12 31 16Q34 24 31 31Q20 34 8 31Q5 23 8 16Z' stroke='#7662a5' stroke-width='1.15'/><path fill='none' d='M10 19L14 17.9' stroke='#fff' stroke-width='2'/><g transform='translate(19.5 23)'><ellipse cx='-7.1' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='7.1' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><path fill='none' d='M-7.3 0q1.7 2.6 3.4 0M3.8999999999999995 0q1.7 2.6 3.4 0' stroke='#492f31' stroke-width='1.6'/><path fill='none' d='M-1.9 1.5q1.9 2.8 3.8 0' stroke='#492f31' stroke-width='1.55'/></g></g><path fill='none' d='M24.5 4H34L24.5 15H34.5' stroke='#624238' stroke-width='5'/><path fill='none' d='M24.5 4H34L24.5 15H34.5' stroke='#ffd35a' stroke-width='2.4'/><path fill='none' d='M13 4.5H17L13 9H17' stroke='#8161c3' stroke-width='1.8'/>"],
+  ["tooth","刷牙","<path fill='#fff7db' d='M5 19C0 10 5 3 11 5Q15 7 19 5C26 2 30 11 25 19Q24 29 21 33Q17 38 16.5 29Q16 23 14.7 23Q13.1 23 12.3 30Q11.4 38 8 33Q5 28 5 19Z'/><path fill='#92d6df' d='M6 18Q7 29 10 33Q7 33 6 24Q4 18 6 18Z' stroke='none'/><path fill='none' d='M7.5 11Q7.5 8 11 8.6' stroke='#fff' stroke-width='2.2'/><g transform='translate(14 14)'><ellipse cx='-6.1' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='6.1' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='-4.6' cy='0' rx='1.4' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='4.6' cy='0' rx='1.4' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M-1.9 1.5q1.9 2.8 3.8 0' stroke='#492f31' stroke-width='1.55'/></g><g transform='rotate(15 31 20)'><rect x='24' y='9' width='9' height='10' rx='2' fill='#72e7de' stroke='#624238'/><path fill='none' d='M25 12.2H29M25 15.4H29' stroke='#458786' stroke-width='1.2'/><rect x='30.5' y='7' width='4.5' height='29' rx='2.2' fill='#ff7c82' stroke='#624238'/><path fill='none' d='M32.8 24V31' stroke='#ffdccc' stroke-width='1.9'/></g>"],
+  ["weight","体重","<rect x='3.5' y='4' width='33' height='32' rx='6' fill='#51d8c3' stroke='#624238'/><path fill='#2eb69e' d='M4.5 27Q8 33 20 32Q32 33 35.5 27V30Q35 35 30 35H10Q5 35 4.5 30Z' stroke='none'/><path fill='#fff9e3' d='M8.2 11Q20 2.7 31.8 11L28 18.8Q20 16 12 18.8Z'/><path fill='none' d='M13 11.5L14 13M20 9.4V11M27 11.5L26 13' stroke='#624238' stroke-width='1.3'/><path fill='none' d='M20 16.8L23.7 10.4' stroke='#ef5653' stroke-width='2.3'/><circle cx='20' cy='16.8' r='1.8' fill='#624238' stroke='none'/><path fill='none' d='M6.8 13.5V19' stroke='#c7fff5' stroke-width='2.2'/><g transform='translate(20 24.5)'><ellipse cx='-8.2' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='8.2' cy='2.5' rx='1.9' ry='1.2' fill='#ff8c88' stroke='none'/><ellipse cx='-6.7' cy='0' rx='1.4' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='6.7' cy='0' rx='1.4' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M-1.9 1.5q1.9 2.8 3.8 0' stroke='#492f31' stroke-width='1.55'/></g>"],
+  ["alarm","早起","<path fill='none' d='M20 8V4M17 4H23M10 11L13 15M30 11L27 15M12 30L9 36M28 30L31 36' stroke='#624238' stroke-width='3.1'/><path fill='#ff7773' d='M4 15C-1 8 8-1 15 5L6 15Q5 16 4 15Z M36 15C41 8 32-1 25 5L34 15Q35 16 36 15Z'/><path fill='none' d='M5.6 9Q6.3 7 8.5 6M32 6L34 8' stroke='#ffe1c4' stroke-width='1.7'/><circle cx='20' cy='21.5' r='14.6' fill='#48c6c0'/><circle cx='20' cy='21.5' r='11.7' fill='#fffbde' stroke-width='1.3'/><path fill='none' d='M14 14.8L20 20L27 14' stroke='#52352e' stroke-width='2.2'/><circle cx='20' cy='20' r='1.7' fill='#ff716c' stroke-width='1'/><g fill='#492f31' stroke='none'><ellipse cx='13.5' cy='27.1' rx='1.9' ry='1.2' fill='#ff957e'/><ellipse cx='15' cy='25' rx='1.25' ry='1.55'/><ellipse cx='26.5' cy='27.1' rx='1.9' ry='1.2' fill='#ff957e'/><ellipse cx='25' cy='25' rx='1.25' ry='1.55'/></g><path fill='none' d='M18.35 26q1.65 2.4 3.3 0' stroke='#492f31' stroke-width='1.4'/>"],
+  ["clean","打扫","<path fill='#75c9fa' d='M15 22L30.5 4.2Q32.5 2.2 34.6 4.4Q36 6 34.6 7.8L19.2 25Z'/><path fill='none' d='M29 8.2L31.7 5.3' stroke='#dbfffc' stroke-width='1.9'/><path fill='#ffda68' d='M4 24Q12 23 17 16L25 23Q22 31 14 37Q11 36 8 34L11 31L6.7 32.5Q3 29 3 25Q3 24 4 24Z'/><path fill='#ffb53d' d='M4 27Q7 29 11 29L7 31.7Q5 30 4 27M10 34Q14 32 20 26Q18 32 14 36Q12 35 10 34Z' stroke='none'/><path fill='none' d='M6.6 28Q13 26 16 22M13.5 32L18 27' stroke='#ac652d' stroke-width='1.4'/><path fill='#ef7c87' d='M14 18L17 15Q18 14 19 15L26 21Q27 22 26 23L23 26Z'/><g transform='translate(9 10) scale(1)'><path fill='#ffde4f' d='M0-6Q1.4-1.5 5 0Q1.25 1.4 0 6Q-1.5 1.3-5 0Q-1.5-1 0-6Z' stroke-width='1.4'/></g><g transform='translate(30 30) scale(0.95)'><path fill='#7befe6' d='M0-6Q1.4-1.5 5 0Q1.25 1.4 0 6Q-1.5 1.3-5 0Q-1.5-1 0-6Z' stroke-width='1.4'/></g><circle cx='25' cy='34' r='1.2' fill='#ffc13a' stroke='none'/>"],
+  ["skincare","护肤","<rect x='15' y='6' width='5' height='8' rx='1' fill='#fbbc57'/><path fill='#ff7c92' d='M11 6Q11 3 14 3H25Q29 3 30 8L27 9L24 7H12Q11 7 11 6Z'/><rect x='11' y='10' width='13' height='6' rx='1.7' fill='#ffad4a'/><path fill='#ff99bb' d='M11 14H24C27 14 29 17 29 20V33Q29 37 25 37H10Q6 37 6 33V20C6 16 9 14 11 14Z'/><path fill='#eb638f' d='M7 31Q17 35 28 31V33Q28 36 25 36H10Q7 36 7 33Z' stroke='none'/><path fill='none' d='M10 22V20Q10 17.5 13 17.5' stroke='#fff3f4' stroke-width='2.5'/><g fill='#492f31' stroke='none'><ellipse cx='10.5' cy='28.1' rx='1.9' ry='1.2' fill='#ff957e'/><ellipse cx='12' cy='26' rx='1.25' ry='1.55'/><ellipse cx='23.5' cy='28.1' rx='1.9' ry='1.2' fill='#ff957e'/><ellipse cx='22' cy='26' rx='1.25' ry='1.55'/></g><path fill='none' d='M15.35 27q1.65 2.4 3.3 0' stroke='#492f31' stroke-width='1.4'/><path fill='#6ee5e9' d='M32 12C30 16 27 18 27 21A5 5 0 1 0 37 21C37 18 34 16 32 12Z'/><path fill='none' d='M30 20L31 18.7' stroke='#ecffff' stroke-width='1.9'/>"],
+  ["medicine","按时吃药","<rect x='8' y='4' width='21' height='7.5' rx='2' fill='#b497fb'/><path fill='none' d='M13 5.8V9M18.5 5.8V9M24 5.8V9' stroke='#7951ba' stroke-width='1.7'/><path fill='#ffa63c' d='M11 11H26V13Q31 15 31 19V32Q31 36 27 36H10Q6 36 6 32V19Q6 15 11 13Z'/><rect x='6' y='17' width='25' height='15' rx='1.5' fill='#fff9df'/><path fill='#e84e5d' d='M15 19H20V22H23V27H20V30H15V27H12V22H15Z' stroke='none'/><path fill='none' d='M11 15L13 14' stroke='#ffe49a' stroke-width='1.8'/><path fill='#fff7ea' d='M23 30L30 23Q33 20 36 23Q39 26 36 29L29 36Q26 39 23 36Q20 33 23 30Z'/><path fill='#48cfc0' d='M26.5 26.5L30 23Q33 20 36 23Q39 26 36 29L32.5 32.5Z'/><path fill='none' d='M31 25L32.4 23.8' stroke='#dffff8' stroke-width='1.6'/>"],
+  ["savings","存钱","<circle cx='21' cy='9.5' r='6.6' fill='#ffca39'/><circle cx='21' cy='9.5' r='4.1' fill='#ffe276' stroke='#db9329' stroke-width='1.6'/><path fill='none' d='M21 7.5V11' stroke='#b7742b' stroke-width='1.9'/><path fill='none' d='M31 20Q37.8 20 37 16Q36.6 13 34.5 14.4Q32.6 16 36.5 18.5' stroke='#624238' stroke-width='1.65'/><path fill='#ff98a9' d='M6 20Q7 16 10 15L8 10Q12 9 16 13Q28 11 32 19Q36 26 30 31L29 36H25L24 33Q17 35 13 32L12 36H8L8 31Q4 29 4 25Z'/><path fill='none' d='M16.5 15.7L24 15.7' stroke='#824149' stroke-width='2.1'/><path fill='none' d='M26 17Q29 18 29.5 20' stroke='#ffe5e4' stroke-width='1.8'/><rect x='2.8' y='21' width='9' height='8.8' rx='3.5' fill='#ff637f'/><path fill='none' d='M5.6 24.5V26M8.8 24.5V26' stroke='#71353b' stroke-width='1.2'/><circle cx='13' cy='20' r='1.65' fill='#4b3038' stroke='none'/><path fill='#ff7283' d='M15 24C16 21 22 21 21 24C21 27 15 27 15 24Z' stroke='none'/><path fill='none' d='M12.5 27Q14 29.5 16.5 27' stroke='#62373e' stroke-width='1.5'/>"],
+  ["budget","记账","<rect x='6' y='3' width='28' height='34' rx='5' fill='#6ed0bf'/><path fill='#419b9f' d='M7 31Q8 34 11 34H29Q32 34 33 31Q33 36 29 36H11Q7 36 7 31Z' stroke='none'/><rect x='10' y='6.5' width='20' height='10' rx='2' fill='#fff8d3' stroke-width='1.4'/><g fill='#492f31' stroke='none'><ellipse cx='13.5' cy='12.6' rx='1.9' ry='1.2' fill='#ff957e'/><ellipse cx='15' cy='10.5' rx='1.25' ry='1.55'/><ellipse cx='26.5' cy='12.6' rx='1.9' ry='1.2' fill='#ff957e'/><ellipse cx='25' cy='10.5' rx='1.25' ry='1.55'/></g><path fill='none' d='M18.35 11.5q1.65 2.4 3.3 0' stroke='#492f31' stroke-width='1.4'/><rect x='10' y='19.5' width='5.7' height='5.5' rx='1.25' fill='#fcfffd' stroke-width='1.4'/><rect x='10' y='27' width='5.7' height='5.5' rx='1.25' fill='#fcfffd' stroke-width='1.4'/><rect x='17' y='19.5' width='5.7' height='5.5' rx='1.25' fill='#fcfffd' stroke-width='1.4'/><rect x='17' y='27' width='5.7' height='5.5' rx='1.25' fill='#fcfffd' stroke-width='1.4'/><rect x='24' y='19.5' width='5.7' height='5.5' rx='1.25' fill='#ffe066' stroke-width='1.4'/><rect x='24' y='27' width='5.7' height='5.5' rx='1.25' fill='#ff8282' stroke-width='1.4'/><path fill='none' d='M25.4 22.25H28.4M26.9 20.75V23.75M25.6 29H28M25.6 30.8H28' stroke='#744232' stroke-width='1.05'/>"],
+  ["phone","少玩手机","<rect x='8' y='3' width='24' height='34' rx='4.8' fill='#535069'/><rect x='10.8' y='6' width='18.4' height='26' rx='2.2' fill='#97e4fa' stroke='none'/><path fill='#cff6ff' d='M11 8Q11 6 13 6H26L11 22Z' stroke='none'/><rect x='16' y='4.9' width='8' height='2.3' rx='1' fill='#535069' stroke='none'/><path fill='none' d='M17 34.4H23' stroke='#f9eaf9' stroke-width='1.8'/><circle cx='20' cy='19' r='12.5' fill='#ff675e'/><circle cx='20' cy='19' r='8.3' fill='#fff8e8' stroke-width='1.3'/><path fill='none' d='M13.5 12.5L26.5 25.5' stroke='#ff675e' stroke-width='4.3'/><path fill='none' d='M10.5 16Q11.3 12.8 14.5 10.8' stroke='#ffd7af' stroke-width='1.7'/>"],
+  ["cook","做饭","<path fill='#e85a48' d='M21 16L31.3 4.3Q33.5 1.6 36 4.1Q38.1 6.5 36 8.6L24.4 19Z'/><circle cx='33.8' cy='6.5' r='1.2' fill='#fff6d0' stroke='none'/><circle cx='17.4' cy='22.4' r='14.6' fill='#65747a'/><circle cx='17.4' cy='22.4' r='11.9' fill='#465468' stroke='#333647' stroke-width='1.25'/><path fill='#fffce7' d='M8 20Q6.8 15 13 15Q15 10 20 13Q28 13 26 20Q32 25 24 29C22 34 13 34 12 29Q3.5 28 8 20Z' stroke='#f8e1ba' stroke-width='1.2'/><circle cx='17.5' cy='22' r='6.8' fill='#ffcc34' stroke='#ed942a' stroke-width='1.3'/><path fill='none' d='M14 18Q15.8 16.6 17 16.9' stroke='#fff9b4' stroke-width='1.6'/><path fill='none' d='M14.5 21V22M20.5 21V22M16 23.2Q17.5 25.2 19 23.2' stroke='#603436' stroke-width='1.45'/>"],
+  ["guitar","练吉他","<path fill='#e38b38' d='M7 21Q10 21 11 16C12 12 17 11 21 14L26 19C29 24 27 27 23 28Q20 28 19 32C17 38 10 38 6 34C1 30 2 23 7 21Z'/><path fill='#ffcd68' d='M8 19Q11 19 12 15C14 10 19 11 23 15C28 20 28 24 23 26Q20 26 18 30C16 36 11 36 6.5 32C1 27 2 21 8 19Z'/><path fill='none' d='M6.2 25Q7.5 22.2 10 22.4' stroke='#fff6c2' stroke-width='2.2'/><path fill='none' d='M8.5 26.8L12.5 30.8' stroke='#96502e' stroke-width='2.7'/><path fill='#d68650' d='M17.5 18L29 6L34 11L22 22Z'/><path fill='none' d='M21 18L32 7' stroke='#fff1c8' stroke-width='1.25'/><circle cx='16.7' cy='22.4' r='4.3' fill='#713c32' stroke='#ad5a2e' stroke-width='1.6'/><path fill='#e37551' d='M27 8L33 2.8L37.3 7L32 13Z'/><path fill='none' d='M27.5 5L29 6.5M31 2.8L32 4M34 12.5L35 13.6M36.5 9L37.5 10' stroke='#624238' stroke-width='1.85'/><g transform='translate(8 9) scale(0.78)'><path fill='#ffcc49' d='M0-6Q1.4-1.5 5 0Q1.25 1.4 0 6Q-1.5 1.3-5 0Q-1.5-1 0-6Z' stroke-width='1.4'/></g>"],
+  ["piano","练琴","<path fill='#a492e4' d='M3 15Q3 12 6 12H34Q37 12 37 15V32Q37 35 34 35H6Q3 35 3 32Z'/><rect x='5.5' y='17' width='29' height='15' rx='1.5' fill='#fffcf1' stroke-width='1.35'/><path fill='none' d='M11.3 18V31M17 18V31M23 18V31M28.7 18V31' stroke='#574453' stroke-width='1.35'/><rect x='9.5' y='16.7' width='3.6' height='9.1' rx='0.8' fill='#443e54' stroke='none'/><rect x='15.2' y='16.7' width='3.6' height='9.1' rx='0.8' fill='#443e54' stroke='none'/><rect x='26.9' y='16.7' width='3.6' height='9.1' rx='0.8' fill='#443e54' stroke='none'/><path fill='none' d='M6 14.8H10' stroke='#fff1fa' stroke-width='1.4'/><path fill='#57d8c4' d='M15 10V5L26 2.7V10Q25.7 13.5 21 12.4Q18 9 23 8.1V6L17.8 7.3V12.4C17 16 10 15 11.5 12Q12 10 15 10Z' stroke-width='1.4'/><g transform='translate(32.4 7) scale(0.67)'><path fill='#ffde4f' d='M0-6Q1.4-1.5 5 0Q1.25 1.4 0 6Q-1.5 1.3-5 0Q-1.5-1 0-6Z' stroke-width='1.4'/></g>"],
+  ["book","翻翻书","<path fill='#4f9bee' d='M3 12Q3 9 6 9Q14 8 20 12Q26 8 34 9Q37 9 37 12V30Q37 33 34 33Q26 32 23 34Q20 37 17 34Q12 32 6 33Q3 33 3 30Z'/><path fill='#fff7d9' d='M6 8Q6 6 8 6Q15 6 20 10Q25 6 32 6Q34 6 34 8V28Q34 29 32 29Q25 29 20 32Q15 29 8 29Q6 29 6 27Z'/><path fill='#ffe5ac' d='M7 25Q14 25 20 29Q26 25 33 25V28Q25 28 20 31Q15 28 7 28Z' stroke='none'/><path fill='none' d='M20 10V17M20 27V31' stroke='#cc9f67' stroke-width='1.4'/><path fill='none' d='M10 12Q13 12 16 14M24 14L27 13' stroke='#8bbee4' stroke-width='1.6'/><path fill='#ff6d6f' d='M27 7Q29 6 31 6V16L29 14L27 16Z'/><ellipse cx='12.3' cy='23.9' rx='2.1' ry='1.3' fill='#ff958a' stroke='none'/><ellipse cx='27.7' cy='23.9' rx='2.1' ry='1.3' fill='#ff958a' stroke='none'/><ellipse cx='14' cy='21' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='26' cy='21' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M18 22.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/>"],
+  ["moon","月牙星","<path fill='#ffcc4c' d='M20 3Q23 3 21 6C14 18 25 28 34 22Q38 20 36 25A17 17 0 1 1 20 3Z'/><path fill='#ffa83e' d='M5 24Q16 42 35 24C30 40 10 40 5 24' stroke='none'/><path fill='none' d='M8 14Q10 9 15 8' stroke='#fff9c4' stroke-width='2.5'/><ellipse cx='7.3' cy='23.9' rx='2.1' ry='1.3' fill='#ff9175' stroke='none'/><ellipse cx='18.7' cy='23.9' rx='2.1' ry='1.3' fill='#ff9175' stroke='none'/><ellipse cx='9' cy='21' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='17' cy='21' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M11 22.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/><path fill='#ffb74f' d='M29 4Q30 2 31 4L32 8L36 10Q38 11 36 12L32 13L30 17Q29 19 28 17L27 13L23 11Q21 10 23 9L27 8Z'/><circle cx='29' cy='10' r='1.6' fill='#fff3a4' stroke='none'/>"],
+  ["water","水滴仔","<path fill='#59c9fc' d='M18 4Q20 1 22 4C28 12 35 18 34 25C32 41 8 41 6 25C5 18 12 12 18 4Z'/><path fill='#3d9ae5' d='M7 24Q19 42 33 23C33 40 8 40 7 24Z' stroke='none'/><path fill='none' d='M11 20Q12 17 16 13' stroke='#e1fcff' stroke-width='3'/><circle cx='18.5' cy='10' r='1.25' fill='#e1fcff' stroke='none'/><ellipse cx='13.3' cy='26.9' rx='2.1' ry='1.3' fill='#ff99a9' stroke='none'/><ellipse cx='26.7' cy='26.9' rx='2.1' ry='1.3' fill='#ff99a9' stroke='none'/><ellipse cx='15' cy='24' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='25' cy='24' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M18 25.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/>"],
+  ["cat","橘猫","<path fill='#ffa849' d='M5 18Q2 9 5 5Q9 3 15 10Q20 8 25 10Q31 3 35 5Q38 9 35 18C41 33 27 35 20 35C13 35 -1 33 5 18Z'/><path fill='#ff928f' d='M7 14Q6 10 7 8L12 12ZM33 14Q34 10 33 8L28 12Z' stroke='none'/><path fill='#d77435' d='M14 11L17 10Q18 19 14 11M18 10H22Q20 22 18 10M23 10L26 11Q22 19 23 10' stroke='none'/><path fill='#fff3d6' d='M7 29Q13 22 20 23Q27 22 33 29C27 36 13 36 7 29Z' stroke='none'/><ellipse cx='11' cy='25' rx='2.3' ry='1.5' fill='#f68771' stroke='none'/><ellipse cx='29' cy='25' rx='2.3' ry='1.5' fill='#f68771' stroke='none'/><ellipse cx='14' cy='22' rx='1.55' ry='2' fill='#492f31' stroke='none'/><ellipse cx='26' cy='22' rx='1.55' ry='2' fill='#492f31' stroke='none'/><path fill='#492f31' d='M18 23Q20 22 22 23L20 25Z' stroke='none'/><path fill='none' d='M20 25Q18 28.5 16 26M20 25Q22 28.5 24 26M3 22L7 23M3 27L7 26M37 22L33 23M37 27L33 26' stroke='#624238' stroke-width='1.5'/>"],
+  ["strawberry","小草莓","<path fill='#ff6170' d='M20 10C36 5 40 19 29 31Q20 43 11 31C0 19 4 5 20 10Z'/><path fill='#eb475e' d='M7 21Q19 39 34 18Q33 26 25 33Q20 38 15 33Q9 27 7 21' stroke='none'/><path fill='#85ca55' d='M16 9Q9 8 9 5Q15 4 18 7Q20 0 23 4L23 8Q28 4 32 7Q31 9 26 10Q31 13 29 15Q24 15 22 13Q20 20 17 13Q11 16 10 14Q10 11 16 9Z'/><path fill='none' d='M10 19L11 17M30 18L31 20M16 29L17 30M24 29L23 30' stroke='#fff6b2' stroke-width='2.2'/><ellipse cx='13.3' cy='24.9' rx='2.1' ry='1.3' fill='#ffad93' stroke='none'/><ellipse cx='26.7' cy='24.9' rx='2.1' ry='1.3' fill='#ffad93' stroke='none'/><ellipse cx='15' cy='22' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='25' cy='22' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M18 23.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/>"],
+  ["cactus","仙人掌","<path fill='#75c985' d='M14 29V23Q3 23 3 14C3 10 9 10 9 14Q9 18 14 17V10C14 1 26 1 26 10V19Q31 19 31 16V13C31 9 37 9 37 13V16Q37 25 26 25V29Z'/><path fill='none' d='M17 11V9M22 8L22 10M7 17L6 15M34 14V15' stroke='#d9f599' stroke-width='1.7'/><ellipse cx='14.8' cy='18.9' rx='2.1' ry='1.3' fill='#ffac89' stroke='none'/><ellipse cx='25.2' cy='18.9' rx='2.1' ry='1.3' fill='#ffac89' stroke='none'/><ellipse cx='16.5' cy='16' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='23.5' cy='16' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M18 17.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/><path fill='#ff9767' d='M10 27H30L28 34Q27 37 24 37H16Q13 37 12 34Z'/><rect x='8' y='24' width='24' height='5' rx='2' fill='#ffc582'/><path fill='none' d='M16 32H21' stroke='#ffe9b4' stroke-width='1.8'/>"],
+  ["rocket","小火箭","<g transform='rotate(38 20 20)'><path fill='#ffb139' d='M15 30Q14 36 20 40Q26 36 25 30Z'/><path fill='#fff7a0' d='M17 31Q18 35 20 36Q22 35 23 31Z' stroke='none'/><path fill='#ff6871' d='M13 18Q6 21 8 31.5L14 28H26L32 31.5Q34 21 27 18Z'/><path fill='#fff3d8' d='M14 30Q5 13 18 1Q20 -1 22 1Q35 13 26 30Z'/><path fill='#ff6871' d='M12 10Q13 6 18 1Q20 -1 22 1Q27 6 28 10Z'/><circle cx='20' cy='19' r='6' fill='#75d9f6' stroke='#624238'/><path fill='none' d='M17 18L19 16' stroke='#fff' stroke-width='2'/><rect x='14' y='28' width='12' height='4' rx='1.7' fill='#9a8cd5'/></g>"],
+  ["toast","黄油吐司","<path fill='#e9964f' d='M6 18Q-1 13 6 7C12 2 28 2 34 7Q41 13 34 18V31Q34 36 29 36H11Q6 36 6 31Z'/><path fill='#fff1be' d='M9 17C2 12 10 7 20 7S38 12 31 17V30Q31 33 28 33H12Q9 33 9 30Z' stroke='#bf6d38'/><g transform='rotate(-13 20 13)'><rect x='14' y='9' width='12' height='8' rx='2.5' fill='#ffcf38'/><path fill='none' d='M17 12H20' stroke='#fffcb8' stroke-width='1.8'/></g><ellipse cx='13.3' cy='25.9' rx='2.1' ry='1.3' fill='#ff9683' stroke='none'/><ellipse cx='26.7' cy='25.9' rx='2.1' ry='1.3' fill='#ff9683' stroke='none'/><ellipse cx='15' cy='23' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='25' cy='23' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M18 24.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/>"],
+  ["flower","雏菊","<path fill='#fff7df' d='M15 9C15 0 25 0 25 9C32 2 38 11 31 15C40 15 40 25 31 25C38 32 29 38 25 31C25 40 15 40 15 31C8 38 2 29 9 25C0 25 0 15 9 15C2 8 11 2 15 9Z'/><circle cx='20' cy='20' r='10' fill='#ffcc44' stroke='#624238'/><path fill='none' d='M15 15L18 14' stroke='#fff2a5' stroke-width='1.8'/><ellipse cx='14.3' cy='22.9' rx='2.1' ry='1.3' fill='#fa8c6e' stroke='none'/><ellipse cx='25.7' cy='22.9' rx='2.1' ry='1.3' fill='#fa8c6e' stroke='none'/><ellipse cx='16' cy='20' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><ellipse cx='24' cy='20' rx='1.45' ry='1.85' fill='#492f31' stroke='none'/><path fill='none' d='M18 21.5q2 3 4 0' stroke='#492f31' stroke-width='1.65'/>"],
+  ["whale","蓝鲸","<path fill='#57bdf3' d='M27 24C28 19 27 14 29 14Q32 14 33 17Q36 14 38 17Q38 24 32 25Q29 35 17 35C4 35 1 26 4 19C8 8 25 10 27 24Z'/><path fill='#fff5dc' d='M5 27Q17 31 30 26Q25 36 12 33Q7 32 5 27Z' stroke='none'/><path fill='#4d9ae7' d='M20 25Q25 23 26 29Q22 32 20 28'/><path fill='none' d='M10 8Q8 4 5 6M14 7V3M18 8Q20 4 23 6' stroke='#50c6eb' stroke-width='2.8'/><path fill='none' d='M8 17L10 16' stroke='#d5fffa' stroke-width='1.9'/><ellipse cx='10' cy='22' rx='1.6' ry='2' fill='#492f31' stroke='none'/><ellipse cx='13' cy='25' rx='2.3' ry='1.3' fill='#ffa39c' stroke='none'/><path fill='none' d='M4 24Q6 26 8 24' stroke='#624238' stroke-width='1.55'/>"],
+  ["camera","拍立得","<rect x='6' y='6' width='6' height='6' rx='2' fill='#ff7877'/><path fill='#ffeaaf' d='M13 11L16 6Q17 5 19 5H23Q25 5 26 6L29 11Z'/><rect x='3' y='10' width='34' height='24' rx='5' fill='#71ccbc'/><path fill='#fff3d8' d='M3 18V15Q3 10 8 10H32Q37 10 37 15V18Z'/><rect x='28' y='12' width='6' height='4' rx='1' fill='#ffcc43'/><circle cx='20' cy='23' r='10' fill='#fff5db' stroke='#624238'/><circle cx='20' cy='23' r='7.2' fill='#6c78bf' stroke='#624238'/><circle cx='17.7' cy='20.7' r='2.35' fill='#e8fcff' stroke='none'/><circle cx='23' cy='25.5' r='1.35' fill='#a7e7ff' stroke='none'/><circle cx='7' cy='23' r='1.8' fill='#ff727e' stroke='#624238'/>"],
+  ["cherry","双樱桃","<path fill='#85cb55' d='M23 8Q17 16 6 8Q14 -1 23 8Z'/><path fill='none' d='M23 5Q21 15 10 23M23 5Q30 11 29 21' stroke='#57743f' stroke-width='2.7'/><circle cx='12' cy='27' r='8.9' fill='#ff6b7b' stroke='#624238'/><circle cx='28' cy='24' r='9.1' fill='#fb4f5f' stroke='#624238'/><path fill='none' d='M7 23L9 22M23 20L25 19' stroke='#ffe4cb' stroke-width='2.2'/><ellipse cx='8.6' cy='27' rx='1.15' ry='1.45' fill='#492f31' stroke='none'/><ellipse cx='15' cy='27' rx='1.15' ry='1.45' fill='#492f31' stroke='none'/><path fill='none' d='M10.5 29Q12 31 13.5 29' stroke='#492f31' stroke-width='1.45'/><ellipse cx='25' cy='24' rx='1.15' ry='1.45' fill='#492f31' stroke='none'/><ellipse cx='31.4' cy='24' rx='1.15' ry='1.45' fill='#492f31' stroke='none'/><path fill='none' d='M26.5 26Q28 28 29.5 26' stroke='#492f31' stroke-width='1.45'/>"],
+  ["shoe","跑鞋","<path fill='#ff9279' d='M6 16L3 10Q2 7 5 7q2 0 5 7Z'/><path fill='#59d6ce' d='M4 27q-1-8 2-15 1-2 4 0 4 3 7 0l1-2q1-3 4 0l5 8q1 2 7 4 3 1 3 6-9 6-33-1Z'/><path fill='#ff725d' d='M4 19q8-2 10 9L4 27Z'/><path d='M20 13l-4 3m7 0-4 3m7 0-4 3' stroke='#fffbe6' fill='none' stroke-width='2.6'/><path fill='#ffcf4c' d='M11 22l6-4-1 4 5-1-8 6 1-4Z' stroke-width='1.1'/><path fill='#fff8df' d='M4 25q7 1 13 2 11 2 19-1 2 0 1 4-1 3-8 3H7q-4 0-4-4 0-3 1-4Z'/><path d='M8 30l-.5 2m5-2-.5 2m17-2-.5 2' fill='none' stroke-width='1.2'/>"],
+  ["sun","小太阳","<path fill='#ffad37' d='M20 2l4 5 7-2 1 7 6 3-4 5 3 6-6 2-1 7-7-2-4 5-4-6-7 2-1-7-5-3 4-6-3-5 6-2 2-7 6 3Z'/><circle cx='20' cy='20' r='12.2' fill='#ffe65b'/><path d='M12 16q1-3 5-4' fill='none' stroke='#fffce0' stroke-width='2.7'/><g stroke='none' fill='#ff9165'><ellipse cx='13.8' cy='22.6' rx='2.3' ry='1.4'/><ellipse cx='26.2' cy='22.6' rx='2.3' ry='1.4'/></g><g fill='#51332e' stroke='none'><ellipse cx='15.5' cy='20.5' rx='1.3' ry='1.55'/><ellipse cx='24.5' cy='20.5' rx='1.3' ry='1.55'/></g><path d='M18 21.7q2 3 4 0' stroke='#51332e' stroke-width='1.45' fill='none'/>"],
+  ["bunny","小白兔","<path fill='#fffaf4' d='M10 16Q3 3 10 2q5-1 8 12h4Q25 1 31 3q6 2-1 14 5 3 5 9 0 10-15 10T5 26q0-6 5-10Z'/><path d='M11 7l3 8M29 8l-3 7' fill='none' stroke='#ffa7bb' stroke-width='3.6'/><path d='M8 30q3 5 13 4 9 0 12-5-3 3-13 3-9 0-12-2Z' fill='#fbdacf' stroke='none'/><g fill='#ffa6b8' stroke='none'><ellipse cx='11.5' cy='27.5' rx='3.1' ry='2'/><ellipse cx='28.5' cy='27.5' rx='3.1' ry='2'/></g><g fill='#503132' stroke='none'><ellipse cx='13.5' cy='24' rx='1.7' ry='2'/><ellipse cx='26.5' cy='24' rx='1.7' ry='2'/></g><path d='M17 26q1.5 2.7 3 0 1.5 2.7 3 0' fill='none'/>"],
+  ["peach","蜜桃","<path fill='#7bd96e' d='M20 12Q21 2 34 3q-3 10-14 9Z'/><path d='M19 12q0-5-4-8' stroke-width='2.5' fill='none'/><path fill='#ff8d9e' d='M20 11Q11 6 6 13q-7 10 6 19l8 5q3-3 9-6 11-7 6-17-5-8-15-3Z'/><path d='M6 21q3 8 10 10 8 3 17-6-2 4-9 7l-4 3Q7 29 6 21Z' fill='#fa6988' stroke='none'/><path d='M20 11q5 3 5 7' fill='none'/><path d='M9 17q1-3 5-3' stroke='#ffe9d9' stroke-width='3' fill='none'/><g stroke='none' fill='#ff5d76'><ellipse cx='12.8' cy='24.1' rx='2.3' ry='1.4'/><ellipse cx='27.2' cy='24.1' rx='2.3' ry='1.4'/></g><g fill='#51332e' stroke='none'><ellipse cx='14.5' cy='22' rx='1.3' ry='1.55'/><ellipse cx='25.5' cy='22' rx='1.3' ry='1.55'/></g><path d='M18 23.2q2 3 4 0' stroke='#51332e' stroke-width='1.45' fill='none'/>"],
+  ["cup","热可可","<path d='M11 10q-2-2 0-4m8 3q-3-3 0-6m7 7q-2-2 0-4' stroke='#bb8062' stroke-width='2.4' fill='none'/><path fill='#ff986f' fill-rule='evenodd' d='M27 16h4q7 0 6 6-1 7-11 7ZM29 20l-1 5q5 0 5-4 0-1-4-1Z'/><path fill='#ff8169' d='M5 15q12 3 25 0l-1 10q-1 9-12 9T6 25Z'/><ellipse cx='17.5' cy='15.5' rx='12.5' ry='3' fill='#ffefd4'/><ellipse cx='17.5' cy='16.1' rx='9.6' ry='1.65' fill='#93523e' stroke='none'/><path fill='#a4e1ea' d='M4 32h28q-2 5-14 5T4 32Z'/><path d='M9 20l.5 2' stroke='#ffdcc0' stroke-width='2.3'/><g stroke='none' fill='#ffba9c'><ellipse cx='11.5' cy='26.3' rx='2.3' ry='1.4'/><ellipse cx='23.5' cy='26.3' rx='2.3' ry='1.4'/></g><g fill='#51332e' stroke='none'><ellipse cx='13.2' cy='24.2' rx='1.3' ry='1.55'/><ellipse cx='21.8' cy='24.2' rx='1.3' ry='1.55'/></g><path d='M15.5 25.4q2 3 4 0' stroke='#51332e' stroke-width='1.45' fill='none'/>"],
+  ["planet","小土星","<g transform='rotate(-22 20 20)'><circle cx='20' cy='20' r='12.9' fill='#c493ff'/><path d='M12 14q2-4 7-4' stroke='#fae7ff' stroke-width='2.5' fill='none'/><path fill='#ffcd59' d='M8 16Q2 17 1 21q0 6 19 6t19-6q-1-4-7-5l1 4q5 3-13 3T7 20Z'/><path d='M13 29q7 4 13 0' stroke='#9c68e8' fill='none' stroke-width='2'/><g stroke='none' fill='#ffadc8'><ellipse cx='14.100000000000001' cy='19.1' rx='2.3' ry='1.4'/><ellipse cx='25.9' cy='19.1' rx='2.3' ry='1.4'/></g><g fill='#51332e' stroke='none'><ellipse cx='15.8' cy='17' rx='1.3' ry='1.55'/><ellipse cx='24.2' cy='17' rx='1.3' ry='1.55'/></g><path d='M18 18.2q2 3 4 0' stroke='#51332e' stroke-width='1.45' fill='none'/></g><path fill='#ffe269' stroke-width='1.2' d='M32 2l1.5 3.5L37 7l-3.5 1.5L32 12l-1.5-3.5L27 7l3.5-1.5Z'/>"],
+  ["bear","小熊","<path fill='#ff7358' d='M10 28q10 4 20 0 4 2 2 7-11 4-24 0-2-5 2-7Z'/><path fill='#dc995e' d='M7 15Q0 11 5 6q5-5 10 2 5-2 10 0 5-7 10-2 5 5-2 9 4 12-3 15-10 5-20 0-7-3-3-15Z'/><path d='M8 11q-1-3 2-2m20 0q3-1 2 2' fill='none' stroke='#ad6343' stroke-width='2.8'/><g stroke='none'><ellipse fill='#fff0c2' cx='20' cy='24' rx='6.1' ry='5.2'/><g fill='#ff997f'><ellipse cx='10.5' cy='23' rx='2.5' ry='1.7'/><ellipse cx='29.5' cy='23' rx='2.5' ry='1.7'/></g><g fill='#4f302c'><ellipse cx='13.5' cy='19' rx='1.6' ry='1.95'/><ellipse cx='26.5' cy='19' rx='1.6' ry='1.95'/><path d='M17.5 21q2.5-1 5 0 0 3-2.5 3t-2.5-3Z'/></g></g><path d='M17.5 25q1.5.5 2.5-1 1 1.5 2.5 1' stroke-width='1.3' fill='none'/>"],
+  ["pencil","铅笔","<g transform='rotate(41 20 20)'><path fill='#ffcf45' d='M13.5 5q0-4 4-4h5q4 0 4 4v23L20 39l-6.5-11Z'/><path fill='#ff8992' d='M13.5 8V5q0-4 4-4h5q4 0 4 4v3Z'/><path d='M16 13v12' stroke='#ffee99' stroke-width='2.5'/><rect x='12.8' y='7' width='14.4' height='4.5' rx='1' fill='#7ad7dd'/><path fill='#ffe1b7' d='M13.5 28l3-2 3.5 2 3.5-2 3 2L20 39Z'/><path fill='#47382f' d='M17.8 35h4.4L20 39Z'/><path d='M17 18v1m6-1v1m-4 2q1 1.8 2 0' fill='none'/></g><path d='M9 36h20q6 0 6-4 0-3-4-3' fill='none' stroke='#5183c3' stroke-width='2.6'/>"],
+  ["leaf","小嫩芽","<path d='M20 33q2-14-7-16m8 10q1-8 8-13' stroke-width='4.5' fill='none'/><path d='M20 33q2-14-7-16m8 10q1-8 8-13' stroke='#8bbb58' stroke-width='1.9' fill='none'/><path fill='#a5e85b' d='M18 20Q3 24 3 7q17-1 15 13Z'/><path fill='#56cf80' d='M22 20Q21 4 37 3q0 18-15 17Z'/><path d='M18 20l-8-7m12 7 9-10' stroke-width='1.5' fill='none'/><path d='M25 11q1-3 5-4' stroke='#c9ff9b' stroke-width='2.3' fill='none'/><path fill='#ffae62' d='M10 26h20l-2 9q0 2-3 2H15q-3 0-3-2Z'/><rect x='8.5' y='23' width='23' height='4.5' rx='1.8' fill='#ff8660'/><path d='M16 31v1m8-1v1m-5 1q1 2 2 0' fill='none'/>"],
+  ["rainbow","彩虹","<path fill='#ff7887' d='M3 25Q3 6 20 6t17 19H26q0-8-6-8t-6 8Z'/><path d='M8 25q0-13 12-13t12 13' fill='none' stroke='#ffda56' stroke-width='4.9'/><path d='M12 25q0-9 8-9t8 9' fill='none' stroke='#61c9ea' stroke-width='3.6'/><path d='M14 25q0-7.5 6-7.5t6 7.5' fill='none'/><path fill='#fffaf1' d='M6 33Q0 31 3 25q1-2 3-2 2-6 7-3 2 1 2 4 6 0 4 6-1 3-5 3ZM26 33q-6 0-5-5 0-3 4-4 0-6 5-5 3 0 4 4 6 2 3 8-1 2-5 2Z'/><path d='M6 27v1m8-1v1m-5 1q1 1.5 2 0m15-2v1m8-1v1m-5 1q1 1.5 2 0' stroke-width='1.4' fill='none'/>"],
+  ["melon","西瓜","<path fill='#6ada87' d='M3 23L18 5q2-2 4 0l15 18Q33 35 20 35T3 23Z'/><path fill='#fff4b5' d='M4 22Q19 40 36 22L22 5q-2-2-4 0Z' stroke='none'/><path fill='#ff6977' d='M6 19q14 16 28 0L22 5q-2-2-4 0Z' stroke='none'/><path fill='none' d='M3 23L18 5q2-2 4 0l15 18'/><path d='M20 10v1m-4 2-1 1m9-1 1 1' stroke-width='1.9' stroke='#914136'/><g stroke='none' fill='#ffb8a2'><ellipse cx='13.9' cy='21.1' rx='2.3' ry='1.4'/><ellipse cx='26.099999999999998' cy='21.1' rx='2.3' ry='1.4'/></g><g fill='#51332e' stroke='none'><ellipse cx='15.6' cy='19' rx='1.3' ry='1.55'/><ellipse cx='24.4' cy='19' rx='1.3' ry='1.55'/></g><path d='M18 20.2q2 3 4 0' stroke='#51332e' stroke-width='1.45' fill='none'/>"],
+  ["music","音符","<path d='M10 26V11q0-2 2-2l21-5q2 0 2 2v19q0 5-7 6-6 1-6-4 0-6 9-6v-9l-17 4v14q0 5-7 6-6 1-5-5 1-5 8-5Z' fill='#a88aff'/><path d='M12 12L32 7' stroke='#eddaff' stroke-width='1.8'/><ellipse fill='#64dbed' cx='7.8' cy='31' rx='5.8' ry='4.5' transform='rotate(-24 7.8 31)'/><ellipse fill='#ff87b5' cx='28.6' cy='26' rx='6.3' ry='4.7' transform='rotate(-24 28.6 26)'/><path fill='#ffdf49' stroke-width='1.25' d='M6 3l1 3 3 1-3 1-1 3-1-3-3-1 3-1Zm14 14 1 3 3 1-3 1-1 3-1-3-3-1 3-1Z'/><path d='M5 31l2-1m19-4 2-1' stroke='white' stroke-width='1.7'/>"],
+  ["avocado","牛油果","<g transform='rotate(11 20 20)'><path d='M20 2.8C28.5 2.8 28.8 11.5 32.2 18.6C37 29.1 29.8 37 20 37C10 37 3.3 29 7.8 18.6C11 11.5 11.7 2.8 20 2.8Z' fill='#589C57'/><path d='M20 5.2C26.8 5.2 26.7 12 30.1 19.8C33.8 28 28 34 20 34C11.8 34 6.4 28 9.9 19.8C13.5 12 13.2 5.2 20 5.2Z' fill='#D7ED72' stroke='none'/><path d='M14.5 11Q15.5 8.1 18.1 7.6' fill='none' stroke='#FFFFCE' stroke-width='2.1'/><circle cx='20' cy='26' r='6.1' fill='#B86C40' stroke='#6F442B'/><path d='M16.7 25Q17.1 23.3 19 23' fill='none' stroke='#FFBF7D' stroke-width='1.9'/><g transform='translate(20 15.5) scale(0.95)'><ellipse cx='-7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='-5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><ellipse cx='5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><path d='M-1.8 1.2Q0 4 1.8 1.2' fill='none' stroke='#472E32' stroke-width='1.5'/></g></g>"],
+  ["star","许愿星","<path d='M17 5Q20 .2 23 5L27 12L35 13.7Q39.3 14.7 36.2 18.6L30.8 24.8L31.5 32.4Q31.8 37.1 27.6 35.5L20 32.3L12.4 35.5Q8.2 37.1 8.5 32.4L9.2 24.8L3.8 18.6Q.7 14.7 5 13.7L13 12Z' fill='#FFDA49'/><path d='M35.5 16.6L29 23.2L29.9 32Q30 34.9 27.7 33.9L20 30.7L12.2 34Q10 35 10 32.2L20 28.2L26.7 30.9L26.3 22.7Z' fill='#FFAA37' stroke='none'/><path d='M16.5 12.9L19.7 6.9M8.4 16.5L11 15.9' fill='none' stroke='#FFF9BA' stroke-width='2.4'/><g transform='translate(20 20) scale(1.08)'><ellipse cx='-7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='-5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><ellipse cx='5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><path d='M-1.8 1.2Q0 4 1.8 1.2' fill='none' stroke='#472E32' stroke-width='1.5'/></g>"],
+  ["penguin","小企鹅","<path d='M12 14Q3.2 18.5 3.1 25Q3.2 28.6 9 25L31 25Q36.8 28.6 36.9 25Q36.8 18.5 28 14Z' fill='#46609A'/><path d='M20 3C9 3 7.4 11 7.4 21C7.4 30.3 10.5 34.3 20 34.3C29.5 34.3 32.6 30 32.6 21C32.6 11 31 3 20 3Z' fill='#5368A7'/><path d='M20 12C15 6.1 10 10.6 10 15.8C10 19.4 9.9 20.8 9.9 23C9.9 29.6 13.6 32.5 20 32.5C26.4 32.5 30.1 29.6 30.1 23C30.1 20.8 30 19.4 30 15.8C30 10.6 25 6.1 20 12Z' fill='#FFFCF3' stroke='none'/><circle cx='14.6' cy='16' r='1.5' fill='#472E32' stroke='none'/><circle cx='25.4' cy='16' r='1.5' fill='#472E32' stroke='none'/><ellipse cx='13.2' cy='19' rx='1.9' ry='1.25' fill='#FF9A83' stroke='none'/><ellipse cx='26.8' cy='19' rx='1.9' ry='1.25' fill='#FF9A83' stroke='none'/><path d='M17.5 18.5Q20 15.8 22.5 18.5L20 20.5Z' fill='#FFAF32' stroke-width='1.2'/><path d='M10 35Q10.6 31.7 14.4 31.7Q18.2 31.7 18.2 35Q14 37.6 10 35ZM30 35Q29.4 31.7 25.6 31.7Q21.8 31.7 21.8 35Q26 37.6 30 35Z' fill='#FFB334'/><path d='M15 7.1L17.8 6.4' fill='none' stroke='#A2BFFB' stroke-width='1.8'/>"],
+  ["ramen","拉面碗","<path d='M19 19L30 3.3M23 19L36.7 5.6' fill='none' stroke='#654036' stroke-width='3.2'/><path d='M19 19L30 3.3M23 19L36.7 5.6' fill='none' stroke='#F9B861' stroke-width='1.2'/><rect x='13' y='31.1' width='14' height='5' rx='2' fill='#EF6551'/><path d='M3 18.5C3 26.4 10 33.3 20 33.3S37 26.4 37 18.5Z' fill='#FF8B79'/><path d='M3 18C3 12.2 37 12.2 37 18C37 23.8 3 23.8 3 18Z' fill='#FFC454'/><path d='M6.4 18.7C4 11.5 10.5 6.8 15.3 9Q21 11.5 18.8 19Z' fill='#FFFBE7'/><circle cx='12.6' cy='14.9' r='3.3' fill='#FFAD2F' stroke='none'/><path d='M16 19Q18.5 13 22 16.6T28 16.6T34 18' fill='none' stroke='#9A5A24' stroke-width='3.9'/><path d='M16 19Q18.5 13 22 16.6T28 16.6T34 18' fill='none' stroke='#FFE66E' stroke-width='1.9'/><path d='M22 11L27 10L27.8 13.4L23 14.7ZM29.3 14L32 12.6L34 16L30.8 17.6Z' fill='#5AAB56' stroke='none'/><path d='M3 18.3Q20 22.2 37 18.3L36.5 21Q20 25 3.5 21Z' fill='#FFF1DB' stroke-width='1.3'/><g transform='translate(20 26.8) scale(0.83)'><ellipse cx='-7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='-5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><ellipse cx='5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><path d='M-1.8 1.2Q0 4 1.8 1.2' fill='none' stroke='#472E32' stroke-width='1.5'/></g>"],
+  ["dumbbell","小哑铃","<g transform='rotate(-29 20 20)'><rect x='0.6' y='17.1' width='38.8' height='5.8' rx='2.8' fill='#AFC5E8'/><path d='M14 19L26 19' fill='none' stroke='#FCFDFF' stroke-width='1.5'/><rect x='3.2' y='11.2' width='6.2' height='17.6' rx='2.6' fill='#6A71D2'/><rect x='30.6' y='11.2' width='6.2' height='17.6' rx='2.6' fill='#6A71D2'/><rect x='7.4' y='8' width='6.8' height='24' rx='3.2' fill='#8DC8FF'/><rect x='25.8' y='8' width='6.8' height='24' rx='3.2' fill='#8DC8FF'/><path d='M10.3 12L10.3 15.7M28.7 12L28.7 15.7' fill='none' stroke='#E9FAFF' stroke-width='2.2'/><path d='M10.5 24.5L10.5 28M29 24.5L29 28' fill='none' stroke='#5795EF' stroke-width='2.7'/></g>"],
+  ["fox","小狐狸","<path d='M6 17Q2.4 10 4.2 4.8Q12.1 5 15.1 10.4Q20 8.7 24.9 10.4Q27.9 5 35.8 4.8Q37.6 10 34 17L37 24.4Q31.6 33.7 20 35.1Q8.4 33.7 3 24.4Z' fill='#FF9544'/><path d='M7 8.3L8.1 15L12.7 11.9ZM33 8.3L31.9 15L27.3 11.9Z' fill='#A64938' stroke='none'/><path d='M4.4 24.4Q12 20.2 20 26Q28 20.2 35.6 24.4Q28.5 33.3 20 33.9Q11.5 33.3 4.4 24.4Z' fill='#FFF5D6' stroke='none'/><ellipse cx='14.6' cy='20.8' rx='1.45' ry='1.9' fill='undefined' stroke='none'/><ellipse cx='25.4' cy='20.8' rx='1.45' ry='1.9' fill='undefined' stroke='none'/><ellipse cx='10.8' cy='24.7' rx='2.15' ry='1.3' fill='#FC9177' stroke='none'/><ellipse cx='29.2' cy='24.7' rx='2.15' ry='1.3' fill='#FC9177' stroke='none'/><path d='M16.8 25.2Q20 23.6 23.2 25.2Q22.6 28 20 28.4Q17.4 28 16.8 25.2Z' fill='#472E32' stroke='none'/><path d='M14.9 15Q16.4 13.4 19 13.4' fill='none' stroke='#FFE7AB' stroke-width='2'/>"],
+  ["mushroom","小蘑菇","<path d='M12.8 17L10 29Q8.5 36.1 20 36.1Q31.5 36.1 30 29L27.2 17Z' fill='#FFF3CB'/><path d='M12 24L13 19H27L28 24Q20 25.6 12 24Z' fill='#FFDE91' stroke='none'/><path d='M20 3.3C11.3 3.3 3.2 12.7 3.2 19Q3.2 24 11.7 22Q20 20 28.3 22Q36.8 24 36.8 19C36.8 12.7 28.7 3.3 20 3.3Z' fill='#FF6054'/><circle cx='20' cy='10.3' r='4.2' fill='#FFFBE8' stroke='none'/><circle cx='9.8' cy='16.7' r='2.8' fill='#FFFBE8' stroke='none'/><circle cx='30.2' cy='16.7' r='2.8' fill='#FFFBE8' stroke='none'/><g transform='translate(20 28) scale(0.9)'><ellipse cx='-7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='-5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><ellipse cx='5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><path d='M-1.8 1.2Q0 4 1.8 1.2' fill='none' stroke='#472E32' stroke-width='1.5'/></g>"],
+  ["donut","甜甜圈","<path d='M20 3.3A16.7 16.7 0 1 0 20 36.7A16.7 16.7 0 1 0 20 3.3ZM20 14.3A5.7 5.7 0 1 1 20 25.7A5.7 5.7 0 1 1 20 14.3Z' fill='#FFBE61' fill-rule='evenodd'/><path d='M4 19C4 10.6 10.6 3.3 20 3.3C29.6 3.3 36.5 10 36.5 18.6Q36.1 23 33.2 22.2Q30 21.6 29.8 25Q29.2 31.7 24.4 29.7Q21.7 28.3 20 30.5Q16.2 35.6 12.6 29.6Q11.4 26.7 9 27C5.4 27.3 4 23 4 19ZM20 13.7A5.9 5.9 0 1 1 20 25.5A5.9 5.9 0 1 1 20 13.7Z' fill='#FF89B7' fill-rule='evenodd' stroke-width='1.4'/><path d='M11.8 11.4L14.5 9.9M29.4 19L32.3 17M10.4 22.1L12.4 24.4' fill='none' stroke='#FFF9DA' stroke-width='2.2'/><path d='M21 7.1L22.5 9.8M8 17.7L10.5 16' fill='none' stroke='#43ACBF' stroke-width='2.3'/><path d='M27.2 10L29.2 12.1M25.9 25.8L27 23.5M15.9 28.6L18.2 28.1' fill='none' stroke='#FFF065' stroke-width='2.2'/>"],
+  ["gamepad","游戏手柄","<rect x='8' y='7.8' width='8' height='5.2' rx='1.8' fill='#6674BD'/><rect x='24' y='7.8' width='8' height='5.2' rx='1.8' fill='#6674BD'/><path d='M11.4 10C6 10 4.6 14.6 3.2 24C2.2 31.4 6 34.4 10.8 30.4L15.1 26.1H24.9L29.2 30.4C34 34.4 37.8 31.4 36.8 24C35.4 14.6 34 10 28.6 10Z' fill='#6EDDD2'/><path d='M6.2 23L7.1 18.6M10.4 12.8L16 12.8' fill='none' stroke='#C8FFF2' stroke-width='1.9'/><path d='M9.2 19.3H15.6M12.4 16.1V22.5' fill='none' stroke='#472E32' stroke-width='3'/><circle cx='26.5' cy='20.8' r='2.2' fill='#FF669B' stroke='#472E32'/><circle cx='31' cy='16.7' r='2.2' fill='#FFCB39' stroke='#472E32'/><path d='M19 22H21.2' fill='none' stroke='#4E6F8A' stroke-width='1.6'/>"],
+  ["sailboat","小帆船","<path d='M19.3 3L29.1 6.1L19.3 9Z' fill='#FF6456'/><path d='M19.3 3V26' fill='none' stroke='#6E4735' stroke-width='2.1'/><path d='M16.6 8.3L4.7 22.3H16.6Z' fill='#FFF5C5'/><path d='M22 9.1V22.3H34Q32 14 22 9.1Z' fill='#FF8A58'/><path d='M23 12.7L28 19.2H23Z' fill='#FFC474' stroke='none'/><path d='M3.5 25H36.5L29 33.6H10.2Z' fill='#78B9FF'/><path d='M9.2 27.8H26.4' fill='none' stroke='#EAF8FF' stroke-width='1.7'/><path d='M3.8 34Q7.9 30.5 11.8 34Q15.7 37.5 20 34Q24.3 30.5 28.2 34Q32 37.5 36.5 34' fill='#49CFCF' stroke='#438FB6' stroke-width='3'/><path d='M3.8 34Q7.9 30.5 11.8 34Q15.7 37.5 20 34Q24.3 30.5 28.2 34Q32 37.5 36.5 34' fill='none' stroke='#B1FFED' stroke-width='1.8'/>"],
+  ["carrot","胡萝卜","<path d='M23 16Q16.8 3.3 22 3Q25.3 2.1 25.5 9Q28.9 1 32.2 4.1Q34.4 6.6 29.9 10.9Q37 8.2 37 13.5Q36.3 18.1 24 17Z' fill='#80CD55'/><path d='M4.3 34.8C1.5 32.5 9.9 15.8 15.1 11.7Q20.1 7.7 26.3 13.6Q31.9 19.3 28.1 24.5C24.1 29.7 7.5 37.4 4.3 34.8Z' fill='#FF9238'/><path d='M12.5 17.8L15.5 14.3L17.1 13.4' fill='none' stroke='#FFE39B' stroke-width='2.15'/><path d='M8.4 25.5L10.6 27.7M14.6 32L13.4 30.3' fill='none' stroke='#B85A32' stroke-width='1.7'/><g transform='rotate(26 19.4 21)'><g transform='translate(19.4 21) scale(0.92)'><ellipse cx='-7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='-5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><ellipse cx='5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><path d='M-1.8 1.2Q0 4 1.8 1.2' fill='none' stroke='#472E32' stroke-width='1.5'/></g></g>"],
+  ["heart","飞行爱心","<path d='M13.8 18C8.9 17.7 5.4 12.2 2.7 12.5Q.2 17.7 5.7 21.2Q3.2 25.8 9 26.5Q8.8 30.5 17.8 29.6Z' fill='#F7FDFF'/><path d='M26.2 18C31.1 17.7 34.6 12.2 37.3 12.5Q39.8 17.7 34.3 21.2Q36.8 25.8 31 26.5Q31.2 30.5 22.2 29.6Z' fill='#F7FDFF'/><path d='M6.1 21.3L9.6 22.5M33.9 21.3L30.4 22.5' fill='none' stroke='#7CB6D7' stroke-width='1.7'/><path d='M20 34C15.5 31.5 7.3 24 7.3 16.1C7.3 8.6 15 6.5 20 12.3C25 6.5 32.7 8.6 32.7 16.1C32.7 24 24.5 31.5 20 34Z' fill='#FF729D'/><path d='M10.7 16Q10.9 12.9 14 12.1' fill='none' stroke='#FFF1EE' stroke-width='2.2'/><path d='M20.3 30.7L23.5 28' fill='none' stroke='#EB467B' stroke-width='2.6'/><g transform='translate(20 20.4) scale(0.95)'><ellipse cx='-7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='7' cy='2' rx='2' ry='1.3' fill='#FF967F' stroke='none'/><ellipse cx='-5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><ellipse cx='5' cy='0' rx='1.25' ry='1.6' fill='#472E32' stroke='none'/><path d='M-1.8 1.2Q0 4 1.8 1.2' fill='none' stroke='#472E32' stroke-width='1.5'/></g>"]
+];
+
+// Illustrations are local to the plugin. Only the stable key and placements are saved.
+const MAGNET_GROUPS = [
+  ["常用","english vocab book focus gym run water alarm sleep diary review meditate clean budget"],
+  ["学习","english vocab listening speaking course book pencil review focus code diary rocket"],
+  ["运动","gym dumbbell run shoe steps cycling swim yoga meditate weight"],
+  ["生活","alarm sleep water tooth skincare medicine clean savings budget phone cook diary heart sun moon leaf"],
+  ["兴趣","piano guitar music camera draw gamepad flower cactus sailboat planet rainbow star"],
+  ["趣味","cat bunny bear penguin fox whale strawberry cherry peach avocado melon carrot mushroom toast cup ramen donut"]
+].map(([label,ids])=>[label,ids.split(" ")]);
+
+// Specific activities take priority over broad terms such as 学习 and 运动.
+const MAGNET_MATCHES = [
+  ["vocab",/背词|单词|词汇|词卡|词根|词组|vocab|anki|flashcard/i],
+  ["listening",/听力|听写|磨耳朵|精听|泛听|听英语|听英文|listening/i],
+  ["speaking",/口语|发音|跟读|朗读|演讲|speaking|pronunciation/i],
+  ["english",/英语|英文|外语|雅思|托福|四六级|多邻国|english|ielts|toefl|duolingo/i],
+  ["code",/编程|代码|刷题|算法|程序设计|前端|写程序|coding|leetcode|python/i],
+  ["focus",/专注|番茄|深度工作|自习|pomodoro|focus/i],
+  ["course",/上课|听课|课程|网课|考研|备考|大学|course/i],
+  ["review",/复习|温习|复练|错题|计划表|清单|review/i],
+  ["draw",/绘画|画画|素描|速写|插画|水彩|美术|画图|drawing|paint/i],
+  ["diary",/日记|日誌|日志|手账|手帐|周记|journal|diary/i],
+  ["piano",/钢琴|弹琴|练琴|键盘乐|piano/i],["guitar",/吉他|尤克里里|guitar/i],
+  ["music",/琴|乐器|唱歌|音乐|听歌|声乐|music/i],["camera",/摄影|拍照|拍摄|相机|photo/i],
+  ["water",/喝水|饮水|补水|water|hydration/i],["tooth",/刷牙|牙线|口腔|洁牙|teeth|dental/i],
+  ["skincare",/护肤|防晒|面膜|洗脸|保湿|skincare/i],["medicine",/吃药|服药|用药|维生素|补剂|medicine|vitamin/i],
+  ["phone",/手机|屏幕时间|短视频|社交媒体|断网|phone/i],
+  ["cycling",/骑行|骑车|单车|自行车|cycling|bike/i],["swim",/游泳|泳池|游水|swim/i],
+  ["yoga",/瑜伽|拉伸|普拉提|柔韧|yoga|stretch/i],["meditate",/冥想|静坐|正念|呼吸|禅修|meditat|mindful/i],
+  ["steps",/步数|走路|散步|步行|徒步|万步|walk|steps/i],["run",/跑步|慢跑|长跑|晨跑|夜跑|跑量|马拉松|run|jog/i],
+  ["shoe",/跑|运动鞋|跳绳|有氧|球类|打球|跳舞|dance/i],
+  ["weight",/称重|体重|称体重|减肥|减重|减脂|weight/i],
+  ["dumbbell",/哑铃|举铁|力量|增肌|卧推|深蹲|俯卧撑|撸铁/i],
+  ["gym",/健身|壶铃|训练|锻炼|运动|gym|fitness|workout/i],
+  ["clean",/清洁|扫地|家务|打扫|整理|收纳|拖地|清理|clean/i],
+  ["budget",/记账|账本|记帐|支出|理财|预算|budget/i],["savings",/存钱|储蓄|攒钱|省钱|saving/i],
+  ["cook",/做饭|下厨|烹饪|煮饭|做菜|烘焙|cook/i],
+  ["cup",/咖啡|喝茶|coffee/i],["toast",/早餐|早饭/],["avocado",/饮食|轻食|膳食|蔬菜/],
+  ["strawberry",/水果|草莓/],["cat",/猫|宠物/],["flower",/花|园艺/],["leaf",/植物|浇水/],
+  ["sleep",/早睡|睡觉|睡眠|午睡|熬夜|入睡|就寝|sleep/i],["alarm",/早起|晨起|起床|按时起|闹钟|wake up/i],
+  ["book",/读|看书|阅读|学习|背诵|read|study/i],["pencil",/写|练字|字帖|书法|笔记|创作|writ/i],
+  ["moon",/晚间|复盘|夜间|睡前|evening/i],["sun",/晒太阳|日光|晨间|morning/i],
+  ["rocket",/工作|项目|目标/],["heart",/家人|感恩|健康|陪伴|爱心/],["gamepad",/游戏|电玩/],["planet",/探索|科学|天文/]
+];
+const MAGNET_GENERAL = "star review sun heart rocket leaf pencil focus rainbow planet moon diary".split(" ");
+const MAGNET_CACHE = new Map();
+function magnetInfo(key) {
+  if (MAGNET_CACHE.has(key)) return MAGNET_CACHE.get(key);
+  const [slug,edition] = key.split(".");
+  const art = MAGNET_ART.find(a => a[0]===slug);
+  if (!art) return null;
+  // The white enamel rim is part of the artwork, so it follows the silhouette
+  // even when the tile is desaturated or displayed against a dark theme.
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 42 42" width="84" height="84">
+    <defs><filter id="rim" x="-25%" y="-25%" width="150%" height="150%">
+      <feMorphology in="SourceAlpha" operator="dilate" radius="1.45" result="edge"/>
+      <feFlood flood-color="#fffdfa"/><feComposite in2="edge" operator="in"/>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter></defs>
+    <g filter="url(#rim)" fill="none" stroke="#624238" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${art[2]}</g>
+  </svg>`;
+  const info = {name:art[1]+(edition ? " "+edition : ""),url:'url("data:image/svg+xml,'+encodeURIComponent(svg)+'")',edition};
+  MAGNET_CACHE.set(key,info);
+  return info;
+}
+function magnetChoices(used) {
+  // Keep each animal/object available in a distinct numbered colourway even
+  // in vaults with more goals than original designs.
+  return MAGNET_ART.map(([id]) => {
+    let key = id;
+    for (let i=2; used.has(key); i++) key = id+"."+i;
+    return key;
+  });
+}
+function chooseMagnet(name,used) {
+  const preferred = MAGNET_MATCHES.find(([,test]) => test.test(name))?.[0];
+  if (preferred) {
+    // A second English goal can still use its own numbered English magnet.
+    let key=preferred;
+    for (let n=2;used.has(key);n++) key=preferred+"."+n;
+    return key;
+  }
+  const unused=MAGNET_GENERAL.find(key=>!used.has(key));
+  if (unused) return unused;
+  const choices=magnetChoices(used);
+  const edition = key => Number(key.split(".")[1] || 1);
+  return choices.reduce((best,key) => edition(key)<edition(best) ? key : best);
+}
+function assignMagnets(goals) {
+  const used = new Set();
+  const missing = [];
+  for (const goal of goals) {
+    const key = goal.magnet;
+    if (typeof key==="string" && /^[a-z]+(?:\.[1-9]\d{0,5})?$/.test(key) && magnetInfo(key) && !used.has(key)) used.add(key);
+    else missing.push(goal);
+  }
+  // Give named habits first pick when opening an older vault.
+  const matched = g => MAGNET_MATCHES.some(([,test]) => test.test(g.name));
+  missing.sort((a,b) => Number(matched(b))-Number(matched(a)));
+  for (const goal of missing) {
+    goal.magnet = chooseMagnet(goal.name,used);
+    used.add(goal.magnet);
+  }
+}
+function magnetIcon(parent,key) {
+  const info = magnetInfo(key);
+  const el = parent.createSpan({cls:"sj-m-art",attr:{"aria-hidden":"true"}});
+  el.style.backgroundImage = info.url;
+  if (info.edition) {
+    el.dataset.edition = info.edition;
+    el.style.setProperty("--m-hue",(Number(info.edition)-1)*137.5+"deg");
+  }
+  return el;
+}
+
+function magnetPicker(form,name,goals,goal) {
+  const used = new Set(goals.filter(g=>g!==goal).map(g=>g.magnet));
+  let picked = goal?.magnet;
+  const selection = () => picked || chooseMagnet(name.value,used);
+  const panel = form.createEl("details",{cls:"sj-m-picker"});
+  const header = panel.createEl("summary");
+  const tabs = panel.createDiv({cls:"sj-m-tabs",attr:{role:"group","aria-label":"贴纸分类"}});
+  const grid = panel.createDiv({cls:"sj-m-options"});
+  const controls = panel.createDiv({cls:"sj-m-controls"});
+  const search = controls.createEl("input",{attr:{type:"search",placeholder:"搜贴纸或习惯","aria-label":"搜索贴纸"}});
+  let group = 0;
+  const base = key => key.split(".")[0];
+  const byName = () => {
+    const id=base(selection());
+    group=(!picked && !name.value.trim()) ? 0 : Math.max(0,MAGNET_GROUPS.findIndex(([,keys])=>keys.includes(id)));
+    search.value="";
+  };
+  const draw = () => {
+    const current=selection();
+    header.empty();
+    magnetIcon(header,current);
+    header.createSpan({text:"冰箱贴 · "+magnetInfo(current).name});
+    header.createEl("small",{text:"换一枚"});
+    const q=search.value.trim().toLowerCase();
+    for (let i=0;i<tabs.children.length;i++) tabs.children[i].setAttr("aria-pressed",String(!q && i===group));
+    const matches = new Set(MAGNET_MATCHES.filter(([,test])=>test.test(q)).map(([key])=>key));
+    const keys = q ? MAGNET_ART.filter(([key,label])=>label.includes(q)||key.includes(q)||matches.has(key)).map(a=>a[0])
+      : MAGNET_GROUPS[group][1];
+    grid.empty();
+    // Keep the selected edition visible even if the original is already taken.
+    const available = new Map(magnetChoices(used).map(key=>[base(key),key]));
+    for (const id of keys) {
+      const key = base(current)===id ? current : used.size>=MAGNET_ART.length ? available.get(id) : id;
+      const taken=used.has(key);
+      const label=magnetInfo(key).name;
+      const b=button(grid,label+(taken?"（已使用）":""),()=>{
+        picked=key;
+        panel.open=false;
+        draw();
+      },{cls:"sj-m-option",iconOnly:true});
+      b.dataset.key=key;
+      b.disabled=taken;
+      b.setAttr("aria-pressed",String(key===current));
+      magnetIcon(b,key);
+    }
+    if (!keys.length) grid.createDiv({cls:"sj-m-no-match",text:"没有匹配的贴纸，试试其他关键词。"});
+  };
+  MAGNET_GROUPS.forEach(([label],i)=>button(tabs,label,()=>{
+    group=i;
+    search.value="";
+    draw();
+  }));
+  button(controls,"按名称自动匹配",()=>{ picked=null; panel.open=false; byName(); draw(); },{cls:"sj-m-auto"});
+  name.addEventListener("input",()=>{ byName(); draw(); });
+  search.oninput=draw;
+  search.onkeydown=event=>{ if (event.key==="Enter") event.preventDefault(); };
+  panel.ontoggle=()=>{ if (panel.open) { byName(); draw(); } };
+  byName();
+  draw();
+  return selection;
+}
+
+const HABIT_COLORS = ["#6962d5","#df8745","#278f93","#c96188","#508bc9","#86a23d","#ac6cb0","#bd6c58"];
+const HABIT_DAYS = [..."一二三四五六日"];
+const habitPercent = s => s.planned ? Math.round(s.done * 100 / s.planned) + "%" : "—";
+const habitMD = day => Number(day.slice(5,7)) + "月" + Number(day.slice(8)) + "日";
+const habitShift = (day,n) => moment(day,dayFormat).add(n,"days").format(dayFormat);
+function habitColor(system,goal) {
+  return HABIT_COLORS[system.goals.indexOf(goal) % HABIT_COLORS.length];
+}
+function habitIcon(parent,name) {
+  const icon = parent.createSpan({cls:"sj-icon"});
+  setIcon(icon,name);
+  return icon;
+}
+function habitButton(parent,label,icon,run,cls="",compact=false) {
+  return button(parent,label,run,{cls:("sj-h-button " + cls).trim(),icon,iconOnly:compact});
+}
+function habitArrow(parent,label,dir,run,disabled=false) {
+  const arrow = habitButton(parent,label,dir < 0 ? "chevron-left" : "chevron-right",run,"sj-h-icon",true);
+  arrow.disabled = disabled;
+  return arrow;
+}
+function habitTabs(parent,items,current,change) {
+  const tabs = parent.createDiv({cls:"sj-h-tabs"});
+  for (const [value,label,icon] of items) {
+    const btn = habitButton(tabs,label,icon,() => change(value));
+    btn.setAttr("aria-pressed",String(current === value));
+  }
+}
+function habitFocus(container) {
+  const el = container.ownerDocument.activeElement;
+  if (el && container.contains(el) && el.matches(":focus-visible")) return el.getAttribute("aria-label");
+}
+function restoreHabitFocus(container,label) {
+  if (!label) return;
+  const match = [...container.querySelectorAll("[aria-label]")].find(b => b.getAttribute("aria-label") === label);
+  match?.focus({preventScroll:true});
+}
+function habitKeyGrid(grid,items,stride,initial) {
+  if (!items.length) return;
+  let active = initial || items[0];
+  for (const item of items) item.tabIndex = item === active ? 0 : -1;
+  grid.onfocusin = event => {
+    if (!items.includes(event.target)) return;
+    active.tabIndex = -1;
+    active = event.target;
+    active.tabIndex = 0;
+  };
+  grid.onkeydown = event => {
+    const dir = {ArrowUp:-stride,ArrowDown:stride,ArrowLeft:-1,ArrowRight:1}[event.key];
+    if (!dir) return;
+    event.preventDefault();
+    items[items.indexOf(active)+dir]?.focus();
+  };
+}
+
+// Use one bucket definition for the trend and every habit lane, including
+// partial first and last weeks. Days without plans never count as misses.
+function habitBuckets(days) {
+  const unit = days.length <= 31 ? "天" : days.length <= 128 ? "周" : days.length <= 744 ? "月" : "年";
+  const buckets = [];
+  for (const day of days) {
+    const date = day.date;
+    const key = unit === "周" ? moment(date,dayFormat).startOf("isoWeek").format(dayFormat) :
+      date.slice(0,unit === "天" ? 10 : unit === "月" ? 7 : 4);
+    let row = buckets.at(-1);
+    if (!row || row.key !== key) {
+      row = {key,start:date,done:0,planned:0};
+      buckets.push(row);
+    }
+    row.end = date;
+    row.done += day.done;
+    row.planned += day.planned;
+  }
+  return {unit,buckets};
+}
+
+
+// Stable scatter within a date. Measure once per calendar width, then size each
+// week for its busiest day. There is no hidden overflow count or fixed row cap.
+function magnetSeed(text) {
+  let h=2166136261;
+  for (const c of text) h=Math.imul(h^c.charCodeAt(0),16777619);
+  h ^= h>>>16;
+  return Math.imul(h,0x45d9f3b)>>>0;
+}
+const magnetClamp = x => Math.max(0,Math.min(1,x));
+function magnetLayout(boards) {
+  const width = boards[0]?.el.clientWidth;
+  if (!width) return;
+  const heights = [];
+  for (const board of boards) {
+    const n = board.pins.length;
+    const fit = Math.max(1,Math.floor(width/(width<66 ? 19 : 22)));
+    board.cols = Math.min(fit,n,n<=4 && n!==3 ? 2 : n<=9 ? 3 : Math.ceil(Math.sqrt(n*1.25)));
+    board.size = Math.min(n<=2 ? 40 : n<=6 ? 35 : n<=9 ? 31 : 26, width/board.cols*.97);
+    const rows = Math.ceil(n/board.cols);
+    heights[board.week] = Math.max(heights[board.week]||0,width<55 ? 35 : 48,Math.ceil(rows*board.size*1.06));
+  }
+  for (const board of boards) {
+    const {pins,cols,size,week,el,date} = board;
+    const height = heights[week];
+    el.style.height=height+"px";
+    el.style.setProperty("--m-size",size+"px");
+    const rows = Math.ceil(pins.length/cols);
+    const home = pins.map(({seed},i) => {
+      const row = Math.floor(i/cols);
+      const count = Math.min(cols,pins.length-row*cols);
+      const cx = (i%cols+.5)*width/count;
+      const cy = (row+.5)*height/rows;
+      const jitter = (s,space) => ((s%101)/100-.5)*Math.min(size*.55,space-size*.83);
+      return [magnetClamp((cx-size/2+jitter(seed,width/count))/Math.max(1,width-size)),
+        magnetClamp((cy-size/2+jitter(seed>>>8,height/rows))/Math.max(1,height-size))];
+    });
+    const spots = pins.map(({goal},i) => {
+      const pos = goal.magnetSpots?.[date];
+      return !board.filtered && Array.isArray(pos) && pos.length===2 && pos.every(v=>Number.isFinite(v)&&v>=0&&v<=1) ? pos : home[i];
+    });
+    // A layout saved on a wide screen can overlap after narrowing the pane.
+    // Fall back to the automatic arrangement without changing saved positions.
+    const collision = spots.some(([x,y],i) => spots[i]!==home[i] && spots.some(([u,v],j) =>
+      i!==j && Math.hypot((x-u)*(width-size),(y-v)*(height-size)) < size*.78));
+    pins.forEach((pin,i) => {
+      pin.pos = collision ? home[i] : spots[i];
+      positionMagnet(pin.el,pin.pos);
+    });
+  }
+}
+function positionMagnet(el,[x,y]) {
+  el.style.left="calc("+x*100+"% - "+x+" * var(--m-size))";
+  el.style.top="calc("+y*100+"% - "+y+" * var(--m-size))";
+}
+
+function wireMagnetDrag(board,pin,system) {
+  const el = pin.el;
+  let drag;
+  el.onpointerdown = event => {
+    if (event.button!==0 || !event.isPrimary || el.disabled) return;
+    pin.moved=false;
+    const rect=board.el.getBoundingClientRect();
+    const own=el.getBoundingClientRect();
+    drag={id:event.pointerId,x:event.clientX,y:event.clientY,
+      w:rect.width-own.width,h:rect.height-own.height,size:own.width};
+    el.setPointerCapture(event.pointerId);
+  };
+  el.onpointermove = event => {
+    if (!drag || event.pointerId!==drag.id) return;
+    const dx=event.clientX-drag.x, dy=event.clientY-drag.y;
+    if (!pin.moved && Math.hypot(dx,dy)<5) return;
+    pin.moved=true;
+    el.addClass("is-moving");
+    drag.pos=[magnetClamp(pin.pos[0]+dx/Math.max(1,drag.w)),magnetClamp(pin.pos[1]+dy/Math.max(1,drag.h))];
+    positionMagnet(el,drag.pos);
+  };
+  el.onlostpointercapture = el.onpointercancel = () => {
+    if (!drag) return;
+    drag=null;
+    el.removeClass("is-moving");
+    positionMagnet(el,pin.pos);
+  };
+  el.onpointerup = event => {
+    if (!drag || event.pointerId!==drag.id) return;
+    const {pos,w,h,size}=drag;
+    drag=null;
+    if (!pos) return;
+    el.removeClass("is-moving");
+    const near = (a,b) => Math.hypot((a[0]-b[0])*w,(a[1]-b[1])*h);
+    const neighbor = board.pins.filter(p=>p!==pin).sort((a,b)=>near(pos,a.pos)-near(pos,b.pos))[0];
+    const swap = neighbor && near(neighbor.pos,pos) < size*.82;
+    const moves = [[pin.goal.id,...(swap ? neighbor.pos : pos)]];
+    if (swap) moves.push([neighbor.goal.id,...pin.pos]);
+    system.placeMagnets(board.date,moves).catch(error => {
+      positionMagnet(el,pin.pos);
+      report(error);
+    });
+  };
+}
+
+function createMagnetBoard(cell,planned,date,week,view) {
+  const el = cell.createDiv({cls:"sj-m-board"});
+  const board = {el,date,week,pins:[],filtered:!!view.goalId};
+  const system = view.system;
+  const today = view.today || checkinToday();
+  const future = date > today;
+  for (const goal of planned) {
+    const done = !future && goal.checks.includes(date);
+    const seed = magnetSeed(date+"|"+goal.id);
+    const label = date+" · "+goal.name+" · "+(future ? "查看计划" : done ? "取消打卡" : date===today ? "打卡" : "补打卡");
+    const pin = {goal,seed};
+    const btn = pin.el = habitButton(el,label,null,event => {
+      if (event.detail>1 || pin.moved && event.detail!==0) return;
+      if (future) return system.side("checkin",date);
+      return system.markGoal(goal,date,view);
+    },"sj-m-pin",true);
+    btn.setAttr("aria-pressed",String(done));
+    btn.tabIndex = date===system.day() ? 0 : -1;
+    btn.style.setProperty("--m-angle",((seed>>>16)%31-15)+"deg");
+    magnetIcon(btn,goal.magnet);
+    if (!future && !board.filtered) wireMagnetDrag(board,pin,system);
+    board.pins.push(pin);
+  }
+  board.pins.sort((a,b) => a.seed-b.seed);
+  return board;
+}
+
+// The period controls describe the charts and counts. The full-year calendar
+// can page independently, so a short period still has a useful yearly context.
+function reportRange(period,offset,custom,today,earliest) {
+  if (period === "自定义") return custom;
+  if (period === "全部") return [earliest,today];
+  const first = moment(today,dayFormat);
+  const months = {"月":1,"季":3,"半年":6,"年":12}[period];
+  if (months) first.startOf("month").subtract(first.month()%months,"months").add(offset*months,"months");
+  else first.startOf("isoWeek").add(offset,"weeks");
+  const last = first.clone().add(months || 1,months ? "months" : "weeks").subtract(1,"day").format(dayFormat);
+  return [first.format(dayFormat),last < today ? last : today];
+}
+
+const insightNumber = value => value.toLocaleString("zh-CN");
+const insightWords = rows => rows.reduce((n,r) => n+r.words,0);
+const insightDate = day => new Date(day).getTime();
+const insightISO = ms => new Date(ms).toISOString().slice(0,10);
+const insightDays = (a,b) => Math.round((insightDate(b)-insightDate(a))/86400000)+1;
+function insightGroups(rows,field) {
+  const map = new Map();
+  for (const row of rows) {
+    const key = row[field];
+    if (!map.has(key)) map.set(key,[]);
+    map.get(key).push(row);
+  }
+  return map;
+}
+
+function insightTrend(start,end,created,completed) {
+  const days = insightDays(start,end);
+  const unit = days<=31 ? "天" : days<=126 ? "周" : days<=730 ? "月" : "年";
+  const key = d => unit==="周" ? insightISO(insightDate(d)-((new Date(d).getUTCDay()+6)%7)*86400000)
+    : d.slice(0,unit==="天" ? 10 : unit==="月" ? 7 : 4);
+  const buckets = new Map();
+  let cursor = start;
+  while (cursor<=end) {
+    const id = key(cursor);
+    const dt = new Date(id.length===4 ? id+"-01-01" : id.length===7 ? id+"-01" : id);
+    if (unit==="年") dt.setUTCFullYear(dt.getUTCFullYear()+1);
+    else if (unit==="月") dt.setUTCMonth(dt.getUTCMonth()+1);
+    else dt.setUTCDate(dt.getUTCDate()+(unit==="周" ? 7 : 1));
+    const next = insightISO(+dt);
+    const last = next>end ? end : insightISO(+dt-86400000);
+    const label = unit==="年" ? id : unit==="月" ? Number(id.slice(5))+"月" : cursor.slice(5).replace("-","/");
+    buckets.set(id,{start:cursor,end:last,label,created:[],completed:[]});
+    cursor = next;
+  }
+  for (const r of created) buckets.get(key(r.created)).created.push(r);
+  for (const r of completed) buckets.get(key(r.completed)).completed.push(r);
+  return {unit,items:[...buckets.values()]};
+}
+
+function insightHelp(app,kind) {
+  const popup = new Modal(app);
+  popup.setTitle(kind==="project" ? "项目统计说明" : kind==="note" ? "笔记统计说明" : "打卡统计说明");
+  const lines = kind==="project" ? [
+    ["项目范围","在任意文件夹新建项目页，或把笔记属性「类型」设为「项目」。兼容原「01 项目」目录及归档中可识别的项目页。"],
+    ["当前状态","读取「状态」或 status。未填写的项目默认进行中，移到归档不代表完成。"],
+    ["期间完成","按「完成日期」「完成时间」或 completed 等日期字段统计，包含此前创建的项目。仅标为已完成且未注明日期的项目只计入状态。"],
+    ["新项目完成率","本期创建且当前状态为已完成的项目数，除以本期新建项目总数。"]
+  ] : kind==="note" ? [
+    ["笔记范围","统计库里的 Markdown 笔记，跳过「附件」和设置中指定的附件目录。每篇笔记只计一次。"],
+    ["字数分布","默认按左侧一级文件夹汇总，包含子文件夹。切换到「所在文件夹」可分开查看各级目录。直接放在库里的笔记归入「根目录」。"],
+    ["优先按类型","先读取笔记属性「类型」或 type，没填时沿用一级文件夹。移动笔记或改名后，报表跟随当前路径更新。"],
+    ["正文字数","按当前正文估算。中文单字、外文单词各计一字，忽略属性、图片和常用 Markdown 标记。按创建日归类，编辑旧文会更新原来的字数。"]
+  ] : [
+    ["月历","点贴纸打卡或撤销，点日期打开清单。选中全部目标时，可在当天格子内拖动贴纸。"],
+    ["连续天数","在所选时间内，计划日完成任意一项即可延续。休息日跳过，今天尚未打卡不会提前中断。"],
+    ["全勤","完成当天的所有计划即计为全勤。归档目标的历史记录仍计入报表。"]
+  ];
+  if (kind!=="checkin") lines.push(["创建日期","优先读取「创建」、created 或「日期」，日记还可从文件名取日期。没有标注时采用文件创建时间。年度热力图单独翻年，点击有颜色的格子可查原文。"]);
+  for (const [label,explain] of lines) {
+    const row = popup.contentEl.createDiv({cls:"sj-r-explain"});
+    row.createEl("strong",{text:label});
+    row.createDiv({text:explain});
+  }
+  popup.open();
+}
+
+const NOTE_GROUP_KEY = "roadmap-journal:note-group";
+const NOTE_GROUPS = new Map([["folder","一级文件夹"],["directory","所在文件夹"],["type","优先按类型"]]);
+
+class InsightPanel {
+  constructor(view,kind) {
+    this.view = view;
+    this.app = view.app;
+    this.project = kind==="project";
+    this.unit = this.project ? "个" : "篇";
+    this.kind = kind;
+    const group = !this.project && this.app.loadLocalStorage(NOTE_GROUP_KEY);
+    this.groupBy = this.project ? "status" : NOTE_GROUPS.has(group) ? group : "folder";
+    this.period = "年";
+    this.offset = 0;
+    this.metric = "count";
+    this.year = null;
+  }
+  async open(row,modal) {
+    const file = this.app.vault.getAbstractFileByPath(row.path);
+    if (!file || file!==row.file) throw Error("这篇笔记已移动或删除，请刷新报表。");
+    await this.app.workspace.getLeaf("tab").openFile(file);
+    modal?.close();
+  }
+  link(list,row,modal,field) {
+    const b = habitButton(list,"打开 "+row.path,"file-text",() => this.open(row,modal),"sj-r-link",true);
+    const text = b.createSpan({cls:"sj-r-filename"});
+    text.createEl("strong",{text:row.title});
+    text.createEl("small",{text:this.project && row.next ? "下一步 · "+row.next : row.directory || "根目录"});
+    if (this.project || (row.type && row.type!==row.directory))
+      b.createSpan({cls:"sj-r-kind",text:this.project ? row.status : row.type});
+    if (!this.project) b.createSpan({cls:"sj-r-words",text:insightNumber(row.words)+" 字"});
+    b.createEl("time",{text:row[field]});
+    habitIcon(b,"arrow-up-right");
+  }
+  showFiles(title,rows,field="created") {
+    if (!rows.length) return;
+    const popup = new Modal(this.app);
+    popup.modalEl.addClass("sj-r-modal");
+    popup.setTitle(title);
+    const search = popup.contentEl.createEl("input",{attr:{type:"search",placeholder:"搜索标题或路径","aria-label":"搜索标题或路径"}});
+    const results = popup.contentEl.createDiv({cls:"sj-r-results"});
+    const sorted = rows.slice().sort((a,b) => b[field].localeCompare(a[field])||a.title.localeCompare(b.title,"zh-CN"));
+    const draw = () => {
+      const q = search.value.trim().toLowerCase();
+      const filtered = q ? sorted.filter(r => r.path.toLowerCase().includes(q)) : sorted;
+      results.empty();
+      results.createDiv({cls:"sj-r-count",text:"共 "+filtered.length+" "+this.unit+" · 按"+(field==="created" ? "创建" : "完成")+"日期排列"});
+      let limit=0;
+      const more = () => {
+        for (const row of filtered.slice(limit,limit+50)) this.link(results,row,popup,field);
+        limit+=50;
+        if (filtered.length>limit) {
+          const next = habitButton(results,"显示更多","chevron-down",() => { next.remove(); more(); });
+        }
+      };
+      more();
+    };
+    search.oninput = draw;
+    draw();
+    popup.open();
+    search.focus();
+  }
+  controls(parent,start,end) {
+    const bar = parent.createDiv({cls:"sj-h-row sj-r-controls"});
+    const left = bar.createDiv({cls:"sj-h-actions"});
+    const date = moment(start,dayFormat);
+    const year = start.slice(0,4)+" 年";
+    const names = {"年":year,"月":year+" "+(date.month()+1)+" 月","季":year+" 第 "+(Math.floor(date.month()/3)+1)+" 季度",
+      "半年":year+(date.month()<6 ? " 上半年" : " 下半年"),"全部":"全部时间","自定义":"自定义","周":habitMD(start)+" – "+habitMD(end)};
+    left.createEl("h2",{text:names[this.period]});
+    const move = (period,offset) => {
+      this.offset=offset;
+      this.period=period;
+      this.year=null;
+      this.draw();
+    };
+    if (this.period!=="全部" && this.period!=="自定义") {
+      habitArrow(left,"上一期",-1,() => move(this.period,this.offset-1),start<="1900-01-01");
+      habitArrow(left,"下一期",1,() => move(this.period,this.offset+1),!this.offset);
+      if (this.offset) habitButton(left,"本期",null,() => move(this.period,0),"sj-h-reset");
+    }
+    const choices = bar.createDiv({cls:"sj-r-period"});
+    for (const key of ["周","月","季","半年","年","全部","自定义"]) {
+      const b = habitButton(choices,key,null,() => {
+        if (key==="自定义") this.custom ||= [start,end];
+        move(key,0);
+      });
+      b.setAttr("aria-pressed",String(key===this.period));
+    }
+    if (this.period==="自定义") {
+      const dates = parent.createDiv({cls:"sj-h-actions sj-r-dates"});
+      const inputs = (this.draft || this.custom).map((value,i) => {
+        if (i) dates.createSpan({text:"至"});
+        const input = dates.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":i?"结束日期":"开始日期"}});
+        input.oninput = () => this.draft=inputs.map(d=>d.value);
+        return input;
+      });
+      habitButton(dates,"应用",null,() => {
+        const [a,b]=inputs.map(d=>d.value);
+        if (!validCheckinDate(a)||!validCheckinDate(b)||a>b||b>this.today) throw Error("请选择截至今天的有效日期范围。");
+        this.custom=[a,b]; this.draft=null;
+        move("自定义",0);
+      },"sj-h-primary");
+    }
+    parent.createDiv({cls:"sj-r-caption",text:start+" — "+end+(this.skipped ? " · 跳过 "+this.skipped+" 篇无法读取的文件" : "")});
+  }
+
+
+  mount(container,rows,today) {
+    this.root=container;
+    this.today=today;
+    this.skipped=rows.skipped;
+    this.rows=rows.filter(r=>r.created<=today).sort((a,b)=>b.created.localeCompare(a.created)||b.file.stat.ctime-a.file.stat.ctime);
+    this.draw();
+  }
+  draw() {
+    const parent = this.root;
+    const scroll = this.view.contentEl.scrollTop;
+    const focus = habitFocus(parent);
+    parent.empty();
+    const earliest = this.rows.at(-1)?.created || this.today;
+    const [start,end] = reportRange(this.period,this.offset,this.custom,this.today,earliest);
+    const inRange = d => d && d>=start && d<=end;
+    const created = this.rows.filter(r=>inRange(r.created));
+    const completed = this.project ? this.rows.filter(r=>inRange(r.completed)) : [];
+    const project=this.project;
+    const noun=project?"项目":"笔记";
+    this.controls(parent,start,end);
+    const totals = parent.createDiv({cls:"sj-r-summary"});
+    const metric = (name,value,unit,rows,field="created") => {
+      const item = rows?.length ? habitButton(totals,"查看"+name+" · "+rows.length+this.unit,null,
+        () => this.showFiles(name,rows,field),"sj-r-stat",true) : totals.createDiv({cls:"sj-r-stat"});
+      item.createSpan({text:name});
+      const number = item.createDiv();
+      number.createEl("strong",{text:typeof value==="number" ? insightNumber(value) : value});
+      if (unit) number.createSpan({text:unit});
+    };
+    metric("新建"+noun,created.length,this.unit,created);
+    if (project) {
+      const done=created.filter(r=>r.status==="已完成");
+      const doing=created.filter(r=>r.status==="进行中");
+      metric("期间完成",completed.length,"个",completed,"completed");
+      metric("仍在进行",doing.length,"个",doing);
+      metric("新项目完成率",created.length ? Math.round(100*done.length/created.length)+"%" : "—","",done);
+    } else {
+      metric("正文字数",insightWords(created),"字");
+      metric("创作天数",new Set(created.map(r=>r.created)).size,"天");
+      metric("日均新建",+(created.length/insightDays(start,end)).toFixed(2),"篇");
+    }
+    if (!this.rows.length) {
+      const empty=parent.createDiv({cls:"sj-r-onboard"});
+      habitIcon(empty,project ? "folder-kanban":"notebook-text");
+      const message=empty.createDiv();
+      message.createEl("strong",{text:project ? "还没有项目页" : "还没有可统计的笔记"});
+      message.createDiv({text:project ? "新建项目页，或把已有笔记的类型设为「项目」。" : "创建一篇 Markdown 笔记后，这里会自动更新。"});
+      if (project) habitButton(empty,"新建项目","plus",() => new InsightProjectForm(this.app).open(),"sj-h-primary");
+    }
+    this.heatmap(parent,Number(end.slice(0,4)));
+    if (this.rows.length) {
+      const charts=parent.createDiv({cls:"sj-r-charts"});
+      this.trend(charts,start,end,created,completed);
+      this.distribution(charts,created);
+      const recent=parent.createDiv({cls:"sj-r-recent"});
+      const head=recent.createDiv({cls:"sj-h-row"});
+      head.createEl("h3",{text:"最近新建的"+noun});
+      if (created.length) habitButton(head,"查看全部 "+created.length+" "+this.unit,"arrow-up-right",()=>this.showFiles("新建"+noun,created));
+      for (const row of created.slice(0,5)) this.link(recent,row,null,"created");
+      if (!created.length) recent.createDiv({cls:"sj-h-empty",text:"这个时间段没有新建"+noun+"。"});
+    }
+    this.view.contentEl.scrollTop=scroll;
+    restoreHabitFocus(parent,focus);
+  }
+
+  heatmap(parent,fallback) {
+    const y=this.year || fallback;
+    const current=Number(this.today.slice(0,4));
+    const start=y+"-01-01", end=y+"-12-31";
+    const count=insightDays(start,end);
+    const pad=(new Date(start).getUTCDay()+6)%7;
+    const weeks=Math.ceil((pad+count)/7);
+    const rows=this.rows.filter(r=>r.created.startsWith(y+"-"));
+    const grouped=insightGroups(rows,"created");
+    const max=Math.max(1,...Array.from(grouped.values(),list=>list.length));
+    const title=this.project ? "项目创建热力图" : "笔记创建热力图";
+    const card=parent.createDiv({cls:"sj-r-panel sj-r-calendar"});
+    const head=card.createDiv({cls:"sj-h-row"});
+    head.createEl("h3",{text:title});
+    const arrows=head.createDiv({cls:"sj-h-actions"});
+    const change=year=>{ this.year=year; this.draw(); };
+    habitArrow(arrows,"热力图上一年",-1,()=>change(y-1),y<=1900);
+    const back=habitButton(arrows,y+" 年",null,()=>change(current),"sj-r-year");
+    back.title="回到今年";
+    habitArrow(arrows,"热力图下一年",1,()=>change(y+1),y>=current);
+    const scroller=card.createDiv({cls:"sj-r-scroll"});
+    const map=scroller.createDiv({cls:"sj-r-map"});
+    map.style.setProperty("--cols",String(weeks));
+    const axis=map.createDiv({cls:"sj-r-months"});
+    for (let m=1;m<=12;m++) {
+      const monthStart=y+"-"+String(m).padStart(2,"0")+"-01";
+      const col=1+Math.floor((pad+insightDays(start,monthStart)-1)/7);
+      axis.createSpan({text:m+"月"}).style.gridColumn=String(col);
+    }
+    const labels=map.createDiv({cls:"sj-r-days"});
+    for (const day of ["一","","三","","五","","日"]) labels.createSpan({text:day});
+    const grid=map.createDiv({cls:"sj-r-grid"});
+    const foot=card.createDiv({cls:"sj-h-row sj-r-heatfoot"});
+    const summary=y+" 年共新建 "+insightNumber(rows.length)+" "+this.unit+" · 活跃 "+grouped.size+" 天";
+    const info=foot.createSpan({text:summary});
+    const key=foot.createDiv({cls:"sj-r-key"});
+    key.createSpan({text:"少"});
+    for (let n=0;n<5;n++) key.createEl("i",{cls:"sj-r-l"+n});
+    key.createSpan({text:"多"});
+    for (let i=0;i<pad;i++) grid.createSpan();
+    let chosen;
+    const cells=[];
+    const startMS=insightDate(start);
+    for (let day=0;day<count;day++) {
+      const date=insightISO(startMS+day*86400000);
+      if (date>this.today) {
+        grid.createSpan({cls:"sj-r-future",attr:{title:date+" · 尚未到来"}});
+        continue;
+      }
+      const list=grouped.get(date) || [];
+      const level=max<=8 ? Math.ceil(4*list.length/Math.max(4,max)) : Math.ceil(4*Math.log1p(list.length)/Math.log1p(max));
+      const label=date+" · 新建 "+list.length+" "+this.unit+(this.project ? "项目":"笔记");
+      const tile=habitButton(grid,label,null,()=>this.showFiles(label,list),"sj-r-day sj-r-l"+level,true);
+      tile.dataset.date=date;
+      if (!list.length) tile.setAttr("aria-disabled","true");
+      if (date===this.today) tile.setAttr("aria-current","date");
+      tile.onfocus=tile.onmouseenter=()=>info.setText(label);
+      tile.onblur=tile.onmouseleave=()=>info.setText(summary);
+      cells.push(tile);
+      if (list.length) chosen=tile;
+    }
+    let active=chosen || cells.at(-1);
+    for (const cell of cells) cell.tabIndex=cell===active ? 0 : -1;
+    grid.onfocusin=event=>{
+      active.tabIndex=-1; active=event.target; active.tabIndex=0;
+    };
+    grid.onkeydown=event=>{
+      const delta={ArrowLeft:-7,ArrowRight:7,ArrowUp:-1,ArrowDown:1}[event.key];
+      if (delta) { event.preventDefault(); cells[cells.indexOf(active)+delta]?.focus(); }
+    };
+    if (active && scroller.scrollWidth>scroller.clientWidth) scroller.scrollLeft=active.offsetLeft-scroller.clientWidth*.72;
+  }
+
+
+  trend(parent,start,end,created,completed) {
+    const project=this.project;
+    const {unit,items}=insightTrend(start,end,created,completed);
+    const panel=parent.createDiv({cls:"sj-r-panel sj-r-trend"});
+    const head=panel.createDiv({cls:"sj-h-row"});
+    head.createEl("h3",{text:project ? "项目进度" : "笔记增长"});
+    habitTabs(head,project ? [["count","分段"],["line","累计"]] : [["count","篇数"],["words","字数"]],
+      this.metric,key=>{this.metric=key;this.draw();});
+    const line=this.metric==="line";
+    const words=this.metric==="words";
+    const unitText=words ? "字":this.unit;
+    const footer=panel.createDiv({cls:"sj-r-series"});
+    const labels=project?["新建","完成"]:[words?"正文字数":"新建"];
+    const totals=project?[created.length,completed.length]:[words?insightWords(created):created.length];
+    labels.forEach((name,i)=>{
+      const row=footer.createSpan();
+      row.createEl("i",{cls:"sj-r-color"+i});
+      row.createSpan({text:name+" "+insightNumber(totals[i])+unitText});
+    });
+    const hint=footer.createSpan({text:"按"+unit+"统计"});
+    if (!totals.some(Boolean)) {
+      panel.createDiv({cls:"sj-h-empty",text:words?"这段时间没有可统计的正文。":"这段时间还没有记录。"});
+      return;
+    }
+    const series=[0,0];
+    for (const item of items) {
+      item.values=[words ? insightWords(item.created) : item.created.length];
+      if (project) item.values.push(item.completed.length);
+      if (line) item.values=item.values.map((value,i)=>series[i]+=value);
+    }
+    const peak=Math.max(...items.flatMap(i=>i.values));
+    const scale=Math.pow(10,Math.floor(Math.log10(peak)));
+    const max=Math.ceil(peak/scale*2)*scale/2;
+    const scroll=panel.createDiv({cls:"sj-r-plot-scroll"});
+    const plot=scroll.createDiv({cls:"sj-r-plot"});
+    plot.style.minWidth=items.length*(project ? 14 : 9)+"px";
+    for (const value of new Set([0,Math.round(max/2),max])) {
+      const guide=plot.createDiv({cls:"sj-r-guide"});
+      guide.style.bottom=value/max*100+"%";
+      guide.createSpan({text:value>=1000 ? +(value/1000).toFixed(1)+"k" : String(value)});
+    }
+    if (line) {
+      const ns="http://www.w3.org/2000/svg";
+      const svg=plot.ownerDocument.createElementNS(ns,"svg");
+      svg.setAttribute("viewBox","0 0 1000 100");
+      svg.setAttribute("preserveAspectRatio","none");
+      svg.setAttribute("aria-hidden","true");
+      labels.forEach((_,j)=>{
+        const path=svg.ownerDocument.createElementNS(ns,"polyline");
+        path.setAttribute("points",items.map((item,i) =>
+          ((i+(j?0.68:0.32))*1000/items.length)+","+(100-100*item.values[j]/max)).join(" "));
+        path.setAttribute("class","sj-r-color"+j);
+        svg.appendChild(path);
+      });
+      plot.appendChild(svg);
+    }
+    const stride=Math.ceil(items.length/6);
+    items.forEach((item,i)=>{
+      const slot=plot.createDiv({cls:line ? "sj-r-slot sj-r-cumulative" : "sj-r-slot"});
+      const from=line ? start : item.start;
+      const dates=from===item.end ? from : from+" — "+item.end;
+      item.values.forEach((value,j)=>{
+        const text=dates+" · "+labels[j]+" "+insightNumber(value)+unitText;
+        const field=j ? "completed" : "created";
+        const bar=habitButton(slot,text,null,()=>this.showFiles(text,
+          line ? (j?completed:created).filter(r=>r[field]<=item.end) : item[field],field),"sj-r-bar sj-r-color"+j,true);
+        if (!value) bar.setAttr("aria-disabled","true");
+        const mark=bar.createEl("i");
+        if (line) { bar.addClass("is-line"); mark.style.bottom=100*value/max+"%"; }
+        else mark.style.height=100*value/max+"%";
+        bar.onmouseenter=bar.onfocus=()=>hint.setText(item.label+" · "+labels[j]+" "+insightNumber(value)+unitText);
+        bar.onmouseleave=bar.onblur=()=>hint.setText("按"+unit+"统计");
+      });
+      if (i%stride===0) slot.createSpan({text:item.label});
+    });
+  }
+
+  distribution(parent,rows) {
+    const project=this.project;
+    const panel=parent.createDiv({cls:"sj-r-panel sj-r-mix"});
+    const head=panel.createDiv({cls:"sj-h-row"});
+    head.createEl("h3",{text:project?"新建项目的当前状态":"字数分布"});
+    if (!project) {
+      const group=head.createEl("select",{cls:"sj-r-group",attr:{"aria-label":"字数分组方式"}});
+      for (const [value,label] of NOTE_GROUPS) group.createEl("option",{text:label,attr:{value}});
+      group.value=this.groupBy;
+      group.onchange=()=>{
+        this.groupBy=group.value;
+        this.app.saveLocalStorage(NOTE_GROUP_KEY,this.groupBy);
+        this.draw();
+      };
+    }
+    const grouped=insightGroups(rows,this.groupBy);
+    const total=project ? rows.length : insightWords(rows);
+    if (!total) {
+      panel.createDiv({cls:"sj-h-empty",text:project?"本期没有新建项目。":"本期没有可统计的正文。"});
+      return;
+    }
+    const groups=[...grouped].map(([key,group])=>({
+      name:key || (grouped.has("根目录") ? "根目录 /" : "根目录"),
+      group,value:project?group.length:insightWords(group)
+    }))
+      .sort((a,b)=>b.value-a.value);
+    if (project && groups.length>8) {
+      const rest=groups.splice(7);
+      groups.push({name:"其他分类",group:rest.flatMap(item=>item.group),value:rest.reduce((n,item)=>n+item.value,0)});
+    }
+    const palette=["#278650","#478cd4","#d4a138","#9368cc","#299f9d","#dc7460","#63758e","#a68b74"];
+    const statusColors={"进行中":"#478cd4","已完成":"#278650","暂停":"#d4a138","待开始":"#8996a7","已归档":"#9368cc","已取消":"#dc7460"};
+    const body=panel.createDiv({cls:project?"sj-r-status":"sj-r-types"});
+    const ring=project ? null : body.createDiv({cls:"sj-r-ring"});
+    const legend=body.createDiv();
+    const stops=[];
+    let offset=0;
+    groups.forEach(({name,group,value},i)=>{
+      const color=(project && Object.hasOwn(statusColors,name) && statusColors[name]) || palette[i] ||
+        "hsl("+Math.round(i*137.508%360)+", 51%, 50%)";
+      const pct=100*value/total;
+      if (pct) stops.push(color+" "+offset+"% "+(offset+pct)+"%");
+      offset+=pct;
+      const amount=insightNumber(value)+(project?" 个":" 字");
+      const text=name+" · "+amount+" · "+pct.toFixed(1)+"%";
+      const row=habitButton(legend,text,null,()=>this.showFiles(text,group),"sj-r-category",true);
+      row.style.setProperty("--category",color);
+      if (!project) row.createEl("i");
+      row.createSpan({text:name});
+      if (project) row.createSpan({cls:"sj-r-status-track"}).createEl("i").style.width=pct+"%";
+      row.createEl("b",{text:amount});
+      if (!project) row.createEl("small",{text:+pct.toFixed(1)+"%"});
+    });
+    if (ring) {
+      ring.style.backgroundImage="conic-gradient("+stops.join(",")+")";
+      const label=ring.createDiv();
+      label.createEl("strong",{text:insightNumber(total)});
+      label.createSpan({text:"字"});
+    } else {
+      const unknown=rows.filter(r=>r.status==="已完成"&&!r.completed);
+      if (unknown.length) habitButton(panel,unknown.length+" 个已完成项目未填完成日期","info",
+        ()=>this.showFiles("缺少完成日期",unknown),"sj-r-unknown");
+    }
+  }
+}
+
+// Nothing is created while browsing. A first project can be started explicitly
+// from an empty report, using the existing vault template when available.
+class InsightProjectForm extends Modal {
+  onOpen() {
+    this.setTitle("新建项目");
+    const form=this.contentEl.createEl("form",{cls:"sj-goal-form"});
+    const name=form.createEl("label",{text:"项目名称"}).createEl("input",{attr:{type:"text",required:true,placeholder:"项目名称"}});
+    const folder=destinationFolder(form,this.app,"project",PROJECTS);
+    form.createDiv({cls:"sj-goal-note",text:"新项目的默认状态为进行中。"});
+    const foot=form.createDiv({cls:"modal-button-container"});
+    button(foot,"取消",()=>this.close());
+    const save=foot.createEl("button",{text:"创建并打开",cls:"mod-cta",attr:{type:"submit"}});
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if (save.disabled) return;
+      save.disabled=true;
+      try {
+        const title=name.value.trim().replace(/\.md$/i,"").trim();
+        if (!title || /[\x00-\x1f<>:"/\\|?*#\[\]^]|^[.]|[.]$/.test(title)) throw Error("请输入有效的项目名。");
+        const {vault,workspace}=this.app;
+        const path=folder.prefix()+title+".md";
+        if (vault.getAbstractFileByPath(path)) throw Error("已有同名项目。");
+        const template=vault.getAbstractFileByPath("模板/项目模板.md");
+        let body=template ? await vault.cachedRead(template) : "## 怎样算完成\n\n## 进展与决定\n";
+        body=body.replaceAll("{{date}}",checkinToday());
+        const fields={"类型":"项目","创建":checkinToday(),"状态":"进行中","完成日期":"","下一步":""};
+        const yaml=body.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+        const extra=Object.entries(fields).filter(([key])=>!yaml || !new RegExp("^"+key+"\\s*:","m").test(yaml[1]))
+          .map(([key,value])=>key+": "+value);
+        if (extra.length) body="---\n"+extra.join("\n")+"\n"+(yaml ? body.slice(body.indexOf("\n")+1) : "---\n\n"+body);
+        if (folder.prefix()+title+".md"!==path) throw Error("保存位置已变化，请重新选择文件夹。");
+        const file=await vault.create(path,body);
+        folder.remember(file);
+        this.close();
+        await workspace.getLeaf("tab").openFile(file);
+      } catch(e) { report(e); save.disabled=false; }
+    };
+    name.focus();
+  }
+}
+
+class CheckinReportView extends ItemView {
+  constructor(leaf,system) {
+    super(leaf);
+    this.system = system;
+    const last = this.app.loadLocalStorage(REPORT_SECTION_KEY);
+    this.section = REPORT_SECTIONS.some(([key])=>key===last) ? last : "note";
+    this.panels = new Map();
+    this.revision = 0;
+    this.page = "calendar";
+    this.month = system.day().slice(0,7);
+    this.period = "月";
+    this.metric = "rate";
+    this.drill = [];
+    this.offset = 0;
+    this.goalId = "";
+    this.today = checkinToday();
+  }
+  getViewType() { return CHECKIN_REPORT; }
+  getDisplayText() { return this.system.reportTitle; }
+  getIcon() { return "chart-column"; }
+  async onOpen() {
+    this.contentEl.addClass("sj-h-report");
+    await this.system.ready;
+    await this.refresh();
+  }
+  async onClose() {
+    this.revision++;
+    this.panels.clear();
+    this.calendarObserver?.disconnect();
+    this.contentEl.empty();
+    this.contentEl.removeClass("sj-h-report");
+  }
+  onDayChanged(date) {
+    this.month = date.slice(0,7);
+    if (this.page === "review" && this.period === "月") this.syncMonth();
+    if (this.section==="checkin") this.refresh();
+  }
+  switchSection(key) {
+    if (key===this.section || !REPORT_SECTIONS.some(([id])=>id===key)) return;
+    this.section=key;
+    this.app.saveLocalStorage(REPORT_SECTION_KEY,key);
+    this.contentEl.scrollTop=0;
+    return this.refresh();
+  }
+  renderReportTabs(page) {
+    const nav=page.createDiv({cls:"sj-r-tabs",attr:{role:"group","aria-label":this.getDisplayText()}});
+    for (const [key,name,icon] of REPORT_SECTIONS) {
+      const b=habitButton(nav,name,icon,()=>this.switchSection(key),"sj-r-tab");
+      b.setAttr("aria-pressed",String(key===this.section));
+    }
+    const actions=nav.createDiv({cls:"sj-h-actions"});
+    if (this.section==="project") habitButton(actions,"新建项目","plus",()=>new InsightProjectForm(this.app).open(),"sj-h-icon",true);
+    habitButton(actions,"统计说明","info",()=>insightHelp(this.app,this.section),"sj-h-icon",true);
+    if (this.section!=="checkin") habitButton(actions,"刷新报表","refresh-cw",()=>{
+      this.system.index.reset();
+      return this.refresh();
+    },"sj-h-icon",true);
+  }
+  async insights(revision) {
+    const host=this.contentEl, section=this.section;
+    const focus=habitFocus(host);
+    const top=host.scrollTop;
+    if (!this.panels.has(section)) this.panels.set(section,new InsightPanel(this,section));
+    const panel=this.panels.get(section);
+    if (host.dataset.section!==section || !host.firstElementChild) {
+      host.empty();
+      host.dataset.section=section;
+      const page=host.createDiv({cls:"sj-h-page"});
+      this.renderReportTabs(page);
+      page.createDiv({cls:"sj-h-empty",text:"正在整理"+(section==="project"?"项目":"笔记")+"…"});
+    }
+    try {
+      const rows=await this.system.index.rows(section);
+      if (revision!==this.revision) return;
+      host.empty();
+      const page=host.createDiv({cls:"sj-h-page"});
+      this.renderReportTabs(page);
+      panel.mount(page.createDiv({cls:"sj-r-content"}),rows,this.today);
+      host.scrollTop=top;
+      restoreHabitFocus(host,focus);
+    } catch (e) {
+      if (revision!==this.revision) return;
+      host.empty();
+      const page=host.createDiv({cls:"sj-h-page"});
+      this.renderReportTabs(page);
+      page.createDiv({cls:"sj-h-empty",text:"报表读取失败，请点击右上方刷新重试。"});
+      report(e);
+    }
+  }
+
+  syncMonth() {
+    const months = d => Number(d.slice(0,4))*12 + Number(d.slice(5,7));
+    this.offset = Math.min(0, months(this.month) - months(checkinToday()));
+  }
+
+  switchPage(page) {
+    if (this.page === page) return;
+    this.page = page;
+    if (page === "review" && this.period === "月") this.syncMonth();
+    this.contentEl.scrollTop = 0;
+    this.refresh();
+  }
+
+  refresh() {
+    const host = this.contentEl;
+    const focus = habitFocus(host);
+    const top = host.scrollTop;
+    const today = checkinToday();
+    if (today !== this.today) {
+      if (!this.system.selectedDate && this.month === this.today.slice(0,7)) this.month = today.slice(0,7);
+      if (this.period === "月") this.syncMonth();
+    }
+    this.today = today;
+    const revision=++this.revision;
+    this.calendarObserver?.disconnect();
+    if (this.section!=="checkin") return this.insights(revision);
+    host.dataset.section="checkin";
+    const all = this.system.goals;
+    const filter = all.find(g => g.id === this.goalId);
+    if (!filter) this.goalId = "";
+    const goals = filter ? [filter] : all;
+    host.empty();
+    const page = host.createDiv({cls:"sj-h-page"});
+    this.renderReportTabs(page);
+    const topbar = page.createDiv({cls:"sj-h-row sj-h-toolbar"});
+    habitTabs(topbar,[["calendar","月历","calendar-days"],["review","回顾","chart-spline"]],this.page,p => this.switchPage(p));
+    const actions = topbar.createDiv({cls:"sj-h-actions"});
+    habitButton(actions,"管理目标","sliders-horizontal",() => this.system.manage(),"sj-h-manage");
+    habitButton(actions,"今日打卡","circle-check",() => this.system.side("checkin"),"sj-h-primary");
+    if (this.system.loadError) {
+      page.createDiv({cls:"sj-h-empty",text:this.system.loadError.message});
+      return;
+    }
+    if (!all.length) {
+      const box = page.createDiv({cls:"sj-h-invite"});
+      habitIcon(box,"sprout");
+      const message = box.createDiv();
+      message.createEl("strong",{text:"从一件小事开始"});
+      message.createDiv({text:"按星期或天数安排计划，完成后在右栏打卡。"});
+      habitButton(box,"新建目标","plus",() => this.system.addGoal(),"sj-h-primary");
+    }
+    if (this.page === "calendar") this.calendar(page,goals);
+    else this.review(page,goals);
+    host.scrollTop = top;
+    restoreHabitFocus(host,focus);
+  }
+
+  picker(parent) {
+    if (this.system.goals.length < 2) return;
+    const select = parent.createEl("select",{cls:"sj-h-picker",attr:{"aria-label":"筛选目标"}});
+    select.createEl("option",{text:"全部目标",attr:{value:""}});
+    for (const goal of this.system.goals) {
+      select.createEl("option",{text:goal.name+(goal.archived ? "（已归档）" : ""),attr:{value:goal.id}});
+    }
+    select.value = this.goalId;
+    select.onchange = () => { this.goalId = select.value; this.refresh(); };
+  }
+
+  calendar(page,goals) {
+    const start = this.month + "-01";
+    const first = moment(start,dayFormat);
+    const count = first.daysInMonth();
+    const end = habitShift(start,count-1);
+    const current = this.month === this.today.slice(0,7);
+    const date = this.system.day();
+    const head = page.createDiv({cls:"sj-h-row sj-h-monthhead"});
+    const left = head.createDiv({cls:"sj-h-actions"});
+    left.createEl("h2",{text:this.month.slice(0,4)+" 年 "+Number(this.month.slice(5))+" 月"});
+    const shift = dir => {
+      this.month = first.clone().add(dir,"months").format(dayFormat).slice(0,7);
+      this.refresh();
+    };
+    habitArrow(left,"上个月",-1,() => shift(-1),start <= "1900-01-01");
+    habitArrow(left,"下个月",1,() => shift(1),current);
+    if (!current || date !== this.today) {
+      habitButton(left,"今天",null,() => this.system.selectDay(this.today),"sj-h-reset");
+    }
+    this.picker(head);
+
+    const summary = page.createDiv({cls:"sj-h-summary"});
+    const stats = checkinStats(goals,start,end);
+    summary.createSpan({text:current ? "本月已完成" : "已完成"});
+    summary.createEl("b",{text:stats.done+" / "+stats.planned+" 次"});
+    summary.createSpan({text:"全勤"});
+    summary.createEl("b",{text:stats.fullDays+" 天"});
+    summary.createSpan({text:current ? "月内连续" : "月末连续"});
+    summary.createEl("b",{text:stats.current+" 天"});
+    summary.title = "仅统计截至今天的计划。计划日完成任一项即延续，休息日跳过。";
+
+    const calendar = page.createDiv({cls:"sj-h-calendar"});
+    const names = calendar.createDiv({cls:"sj-h-weeks"});
+    for (const day of HABIT_DAYS) names.createSpan({text:"周"+day});
+    const grid = calendar.createDiv({cls:"sj-h-dates"});
+    const pad = first.isoWeekday()-1;
+    const total = Math.ceil((pad+count)/7)*7;
+    const boards = [];
+    const items = [];
+    let chosen;
+    for (let i=0; i<total; i++) {
+      const d = habitShift(start,i-pad);
+      const number = String(Number(d.slice(8)));
+      if (i<pad || i>=count+pad) {
+        grid.createSpan({cls:"sj-h-outside",text:number});
+        continue;
+      }
+      const future = d > this.today;
+      const planned = goals.filter(goal => checkinDue(goal,d));
+      const done = future ? [] : planned.filter(goal => goal.checks.includes(d));
+      const text = !planned.length ? "无计划" : future ? "计划 "+planned.length+" 项" : "已完成 "+done.length+" / "+planned.length+" 项";
+      const label = d+" · "+text;
+      const cell = grid.createDiv({cls:"sj-m-day"});
+      const tile = habitButton(cell,label,null,() => this.system.side("checkin",d),"sj-h-date",true);
+      if (future) cell.addClass("is-upcoming");
+      tile.dataset.date = d;
+      tile.setAttr("aria-pressed",String(d === date));
+      if (d === this.today) tile.setAttr("aria-current","date");
+      if (d === date) chosen = tile;
+      items.push(tile);
+      const top = tile.createSpan({cls:"sj-h-daynum"});
+      top.createSpan({text:number});
+      if (planned.length) {
+        if (future) top.createEl("small",{text:planned.length+" 项"});
+        else if (done.length === planned.length) habitIcon(top,"check");
+        else top.createEl("small",{text:done.length+"/"+planned.length});
+        boards.push(createMagnetBoard(cell,planned,d,Math.floor(i/7),this));
+        tile.title = label+"\n"+planned.map(g => (done.includes(g) ? "✓ " : "○ ")+g.name).join("\n");
+      }
+    }
+    habitKeyGrid(grid,items,7,chosen || items.at(-1));
+    if (boards.length) {
+      let width = 0;
+      const arrange = () => {
+        if (!grid.isConnected || grid.clientWidth===width) return;
+        width = grid.clientWidth;
+        magnetLayout(boards);
+      };
+      arrange();
+      // Measure the viewport, not the grid whose height the layout changes.
+      const win = grid.ownerDocument.defaultView;
+      this.calendarObserver = new win.ResizeObserver(() => {
+        if (width!==grid.clientWidth) win.requestAnimationFrame(arrange);
+      });
+      this.calendarObserver.observe(this.contentEl);
+    }
+    const legend = page.createDiv({cls:"sj-h-key"});
+    legend.createSpan({cls:"sj-h-tip",text:"点日期看清单，点贴纸打卡"+(this.goalId ? "" : "，在格内拖动摆放")});
+    legend.createSpan({text:"灰色待完成 · 彩色已打卡"});
+    if (this.system.goals.length) this.lanes(page,start,end,true);
+  }
+
+  lanes(page,start,end,monthly) {
+    const head = page.createDiv({cls:"sj-h-row sj-h-lanehead"});
+    const heading = head.createDiv({cls:"sj-h-actions"});
+    heading.createEl("h3",{text:monthly ? "我的冰箱贴" : "目标对比"});
+    if (this.goalId) habitButton(head,"清除筛选","x",() => { this.goalId=""; this.refresh(); });
+    else habitButton(head,"添加目标","plus",() => this.system.addGoal(),"sj-h-add");
+    const rows = this.system.goals.map(g => {
+      const s = checkinStats([g],start,end);
+      return {g,s};
+    }).filter(({g,s}) => !g.archived || s.planned || g.id===this.goalId);
+    if (!monthly) {
+      rows.sort((a,b) => b.s.done - a.s.done);
+      const pending = rows.filter(({g,s}) => !g.archived && s.done<s.planned && (!this.goalId || this.goalId===g.id));
+      const missed = pending.reduce((n,{s}) => n+s.planned-s.done,0);
+      if (missed) heading.createSpan({text:pending.length+" 个目标待跟进 · 共 "+missed+" 次未完成"});
+    }
+    const list = page.createDiv({cls:monthly ? "sj-m-key" : "sj-h-lanes"});
+    for (const {g,s} of rows) {
+      const label = g.name+" · "+s.done+" / "+s.planned+" 次 · "+(this.goalId===g.id ? "取消筛选" : "只看此目标");
+      const row = habitButton(list,label,null,() => {
+        this.goalId = this.goalId===g.id ? "" : g.id;
+        this.refresh();
+      },monthly ? "sj-m-pair" : "sj-h-lane",true);
+      row.style.setProperty("--habit",habitColor(this.system,g));
+      row.setAttr("aria-pressed",String(this.goalId===g.id));
+      const title = row.createSpan({cls:"sj-h-lanename"});
+      magnetIcon(title,g.magnet);
+      title.createSpan({text:g.name+(g.archived ? " · 已归档" : "")});
+      if (monthly) continue;
+      {
+        const tape = row.createSpan({cls:"sj-h-tape"});
+        for (const part of habitBuckets(s.days).buckets) {
+          const mark = tape.createSpan();
+          if (part.planned) {
+            mark.style.setProperty("--amount",Math.round(part.done*100/part.planned)+"%");
+            mark.title = part.start+(part.end!==part.start ? " 至 "+part.end : "")+" · "+part.done+"/"+part.planned+" 次";
+          } else mark.addClass("sj-h-rest");
+        }
+      }
+      row.createSpan({text:s.done+" / "+s.planned,cls:"sj-h-numbers"});
+      row.createEl("strong",{text:habitPercent(s)});
+    }
+    if (!rows.length) list.createDiv({cls:"sj-h-empty",text:"这段时间没有计划中的目标。"});
+  }
+
+  range(goals,today) {
+    return reportRange(this.period,this.offset,this.custom,today,goals.reduce((d,g)=>g.start<d?g.start:d,today));
+  }
+
+  review(page,goals) {
+    const [start,end] = this.range(goals,this.today);
+    if (this.period === "月") this.month = start.slice(0,7);
+    const tools = page.createDiv({cls:"sj-h-row sj-h-filters"});
+    const group = tools.createDiv({cls:"sj-h-actions"});
+    if (this.drill.length) {
+      habitButton(group,"返回上一级","chevron-left",() => {
+        Object.assign(this,this.drill.pop());
+        this.refresh();
+      },"sj-h-reset");
+    }
+    const range = group.createEl("select",{attr:{"aria-label":"统计周期"}});
+    for (const period of ["周","月","季","半年","年","全部","自定义"]) {
+      range.createEl("option",{text:period.length===1 || period==="半年" ? "按"+period : period,attr:{value:period}});
+    }
+    range.value = this.period;
+    range.onchange = () => {
+      this.drill.length = 0;
+      if (range.value === "自定义") this.custom ||= [start,end];
+      this.period = range.value;
+      this.offset = 0;
+      this.refresh();
+    };
+    if (this.period === "自定义") {
+      const dates = (this.draft || this.custom).map((value,index) => {
+        if (index) group.createSpan({text:"至"});
+        const el = group.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":index ? "截至日期":"起始日期"}});
+        el.oninput = () => { this.draft = dates.map(d => d.value); };
+        return el;
+      });
+      habitButton(group,"应用",null,() => {
+        const [a,b] = dates.map(e => e.value);
+        if (!validCheckinDate(a) || !validCheckinDate(b) || a>b || b>this.today) throw Error("请选择截至今天的有效日期范围。");
+        this.drill.length = 0;
+        this.custom = [a,b];
+        this.draft = null;
+        this.refresh();
+      },"sj-h-reset");
+    } else {
+      const move = n => { this.offset += n; this.refresh(); };
+      if (this.period !== "全部") habitArrow(group,"上一期",-1,() => move(-1),start <= "1900-01-01");
+      group.createSpan({cls:"sj-h-datelabel",text:start===end ? start : start+" — "+(start.slice(0,4)===end.slice(0,4) ? end.slice(5) : end)});
+      if (this.period !== "全部") habitArrow(group,"下一期",1,() => move(1),!this.offset);
+    }
+    this.picker(tools);
+    const stats = checkinStats(goals,start,end);
+    const byDay = stats.days;
+    const summary = page.createDiv({cls:"sj-h-overview"});
+    const main = summary.createDiv();
+    main.createDiv({text:"计划完成率"});
+    main.createEl("strong",{text:habitPercent(stats)});
+    main.createSpan({text:stats.done+" / "+stats.planned+" 次"});
+    const values = summary.createDiv({cls:"sj-h-totals"});
+    for (const [label,value] of [["打卡天数",stats.activeDays],["全勤",stats.fullDays],
+      [end === this.today ? "当前连续" : "期末连续",stats.current],["最长连续",stats.best]]) {
+      const item = values.createDiv();
+      item.createSpan({text:label});
+      item.createEl("b",{text:value+" 天"});
+    }
+    summary.title = "按计划日统计，完成任意一项即可延续。未安排的日期不计入分母，也不会打断连续天数。";
+    if (stats.planned) {
+      this.plot(page,byDay);
+      if (byDay.length>31) this.heatmap(page,byDay);
+    } else page.createDiv({cls:"sj-h-empty",text:"这段时间还没有打卡计划。"});
+    if (this.system.goals.length) this.lanes(page,start,end,false);
+  }
+
+  plot(page,days) {
+    const {unit,buckets} = habitBuckets(days);
+    const box = page.createDiv({cls:"sj-h-plot"});
+    const head = box.createDiv({cls:"sj-h-row"});
+    const rate = this.metric === "rate";
+    const max = rate ? 100 : Math.max(1,...buckets.map(p => p.done));
+    const group = head.createDiv({cls:"sj-h-actions"});
+    group.createEl("h3",{text:"打卡趋势"});
+    habitTabs(group,[["rate","完成率"],["count","次数"]],this.metric,metric => {
+      this.metric = metric;
+      this.refresh();
+    });
+    const hint = "按"+unit+"统计 · 不计休息日";
+    const info = head.createSpan({text:hint});
+    const area = box.createDiv({cls:"sj-h-plotarea"});
+    for (const n of new Set([max,Math.round(max/2),0])) {
+      const line = area.createDiv({cls:"sj-h-guide"});
+      line.style.bottom = 100*n/max+"%";
+      line.createSpan({text:n+(rate ? "%" : " 次")});
+    }
+    const svg = (parent,tag,params) => {
+      const node = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg",tag);
+      for (const [k,v] of Object.entries(params)) node.setAttribute(k,v);
+      parent.appendChild(node);
+      return node;
+    };
+    const chart = svg(area,"svg",{viewBox:"0 0 1000 100",preserveAspectRatio:"none","aria-hidden":"true"});
+    let points = [];
+    const finish = () => {
+      if (points.length>=2) {
+        const d = "M"+points.join(" L");
+        svg(chart,"path",{d:d+" L"+points.at(-1)[0]+" 100 L"+points[0][0]+" 100 Z",fill:"currentColor",opacity:".09"});
+        svg(chart,"path",{d,stroke:"currentColor","stroke-width":2,"stroke-linejoin":"round",fill:"none","vector-effect":"non-scaling-stroke"});
+      }
+      points = [];
+    };
+    const stride = Math.ceil(buckets.length/6);
+    buckets.forEach((p,i) => {
+      const text = (p.start===p.end ? p.start : p.start+" 至 "+p.end)+" · "+
+        (p.planned ? p.done+"/"+p.planned+" 次 · "+habitPercent(p) : "休息日");
+      const item = habitButton(area,text,null,() => {
+        if (unit==="天") return this.system.side("checkin",p.start);
+        this.drill.push({period:this.period,offset:this.offset,custom:this.custom,draft:this.draft});
+        this.period = "自定义";
+        this.custom = [p.start,p.end];
+        this.draft = null;
+        this.refresh();
+      },"sj-h-point",true);
+      if (p.planned) {
+        const y = 100*(1-p.done/(rate ? p.planned : max));
+        points.push([1000*(i+.5)/buckets.length,y]);
+        item.createEl("i").style.top = y+"%";
+      } else finish();
+      item.onfocus = item.onmouseenter = () => info.setText(text);
+      item.onblur = item.onmouseleave = () => info.setText(hint);
+      if (i%stride===0) item.createSpan({text:unit==="年" ? p.start.slice(0,4) : unit==="月" ?
+        Number(p.start.slice(5,7))+"月" : p.start.slice(5).replace("-","/")});
+    });
+    finish();
+  }
+
+  heatmap(page,days) {
+    const slice = days.slice(-366);
+    const header = page.createDiv({cls:"sj-h-row sj-h-heathead"});
+    header.createEl("h3",{text:"打卡热力图"});
+    const hint = (days.length>slice.length ? "最近 366 天 · " : "")+"颜色越深，完成率越高";
+    const info = header.createSpan({text:hint});
+    const pad = moment(slice[0].date,dayFormat).isoWeekday()-1;
+    const weeks = Math.ceil((slice.length+pad)/7);
+    const map = page.createDiv({cls:"sj-h-map"});
+    const labels = map.createDiv({cls:"sj-h-weeklabels"});
+    for (const day of HABIT_DAYS) labels.createSpan({text:day});
+    const scroll = map.createDiv({cls:"sj-h-mapscroll"});
+    const table = scroll.createDiv();
+    table.style.setProperty("--weeks",String(weeks));
+    table.style.minWidth = weeks*(weeks<=16 ? 40 : 12)+"px";
+    const axis = table.createDiv({cls:"sj-h-axis"});
+    let last = -3;
+    for (let i=0;i<weeks;i++) {
+      const date = slice[Math.max(0,i*7-pad)].date;
+      const tick = axis.createSpan();
+      if (weeks<=16) tick.setText(date.slice(5).replace("-","/"));
+      else if (i-last >= 3 && i<weeks-1 && (!i || Number(date.slice(8))<=7)) {
+        tick.setText(Number(date.slice(5,7))+"月");
+        last = i;
+      }
+    }
+    const grid = table.createDiv({cls:"sj-h-heat"});
+    for (let i=0;i<pad;i++) grid.createSpan();
+    const cells = slice.map(d => {
+      const text = d.date+" · "+(d.planned ? d.done+"/"+d.planned+" 次 · "+habitPercent(d) : "休息日");
+      const b = habitButton(grid,text,null,() => this.system.side("checkin",d.date),"sj-h-tile",true);
+      b.onfocus = b.onmouseenter = () => info.setText(text);
+      b.onblur = b.onmouseleave = () => info.setText(hint);
+      if (d.planned) b.style.setProperty("--amount",Math.round(100*d.done/d.planned)+"%");
+      else b.addClass("sj-h-rest");
+      if (d.date===this.system.day()) b.setAttr("aria-current","date");
+      return b;
+    });
+    // DOM order goes down the heatmap by days, then across by weeks.
+    let current = cells.find(c => c.hasAttribute("aria-current")) || cells.at(-1);
+    for (const cell of cells) cell.tabIndex = cell===current ? 0 : -1;
+    scroll.scrollLeft = current.offsetLeft - scroll.clientWidth/2;
+    grid.onfocusin = e => { current.tabIndex=-1; current=e.target; current.tabIndex=0; };
+    grid.onkeydown = e => {
+      const delta = {ArrowUp:-1,ArrowDown:1,ArrowLeft:-7,ArrowRight:7}[e.key];
+      if (delta) { e.preventDefault(); cells[cells.indexOf(current)+delta]?.focus(); }
+    };
+  }
+}
+
+class CheckinSideView extends ItemView {
+  constructor(leaf,system) {
+    super(leaf);
+    this.system = system;
+    this.tab = "checkin";
+    this.mode = "list";
+  }
+  getViewType() { return CHECKIN_SIDE; }
+  getDisplayText() { return "打卡与速记"; }
+  getIcon() { return "list-checks"; }
+
+  async onOpen() {
+    const plugin = this.system.plugin;
+    await this.system.ready;
+    this.contentEl.empty();
+    this.contentEl.addClass("sj-h-side");
+    const root = this.contentEl.createDiv({cls:"sj-root sj-h-sidebody"});
+    const header = root.createDiv({cls:"sj-h-row"});
+    const tabs = header.createDiv({cls:"sj-h-tabs"});
+    this.tabs = {
+      checkin:habitButton(tabs,"打卡","list-checks",() => this.showTab("checkin")),
+      quick:habitButton(tabs,"速记","square-pen",() => this.showTab("quick"))
+    };
+    this.tools = header.createDiv({cls:"sj-h-actions"});
+    habitButton(this.tools,"新建目标","plus",() => this.system.addGoal(),"sj-h-icon",true);
+    habitButton(this.tools,"管理目标","settings-2",() => this.system.manage(),"sj-h-icon",true);
+    this.body = root.createDiv();
+    this.quick = root.createDiv({cls:"sj-h-quick"});
+    this.recentUpdates = {refresh:() => { if (this.tab === "quick") this.renderRecent(); }};
+    plugin.panels.add(this.recentUpdates);
+    this.showTab(this.tab);
+  }
+  async onClose() {
+    this.system.plugin.panels.delete(this.recentUpdates);
+    this.composer?.dispose();
+    this.composer = this.body = this.quick = this.recent = null;
+    this.contentEl.removeClass("sj-h-side");
+    this.contentEl.empty();
+  }
+  showTab(tab,date) {
+    this.tab = tab === "quick" ? "quick" : "checkin";
+    if (validCheckinDate(date)) this.mode = "list";
+    if (!this.body) return;
+    this.contentEl.scrollTop = 0;
+    for (const [id,btn] of Object.entries(this.tabs)) btn.setAttr("aria-pressed",String(id === this.tab));
+    this.tools.hidden = this.body.hidden = this.tab !== "checkin";
+    this.quick.hidden = !this.body.hidden;
+    if (this.tab === "checkin") return this.refresh();
+    if (!this.composer) {
+      this.composer = composer(this.system.plugin,this.quick,() => {
+        new Notice("已记入今日日记",1800);
+        if (this.tab === "quick") this.composer?.area.focus();
+      },"home");
+      const title = this.quick.createDiv({cls:"sj-h-row sj-h-caption"});
+      title.createEl("strong",{text:"最近记录"});
+      button(title,"回顾速记",() => this.system.history(),{cls:"sj-h-button",icon:"history"});
+      this.recent = this.quick.createDiv();
+    }
+    this.renderRecent();
+    this.composer.area.focus();
+  }
+  renderRecent() {
+    if (!this.recent) return;
+    const plugin = this.system.plugin;
+    this.recent.empty();
+    const days = [...plugin.pages.values()].filter(rows => rows.length)
+      .sort((a,b) => b[0].day.localeCompare(a[0].day));
+    let count = 0;
+    for (const rows of days) {
+      for (const item of [...rows].sort((a,b) => b.time.localeCompare(a.time) || b.start-a.start)) {
+        const label = [item.day,item.time].filter(Boolean).join("  ");
+        const row = button(this.recent,label,() => this.app.workspace.openLinkText(
+          item.file.path + (item.id ? "#^"+item.id : ""),"",true),{cls:"sj-h-button sj-h-record"});
+        const text = plainExcerpt(item.text);
+        row.createSpan({text:text.slice(0,180)});
+        row.setAttr("aria-label","打开记录 " + label + " " + text.slice(0,60));
+        if (++count === 6) return;
+      }
+    }
+    if (!count) this.recent.createDiv({cls:"sj-h-empty",text:plugin.ready ? "写下第一条速记后，会在这里看到它。" : "正在读取日记…"});
+  }
+
+  onDayChanged() { this.refresh(); }
+  choose(date) {
+    this.system.selectDay(date,this);
+    this.refresh();
+  }
+
+  refresh() {
+    if (!this.body || this.tab !== "checkin") return;
+    const {body,system} = this;
+    const scroll = this.contentEl.scrollTop;
+    const focus = habitFocus(body);
+    body.empty();
+    if (system.loadError) {
+      body.createDiv({cls:"sj-h-empty",text:system.loadError.message});
+      return;
+    }
+    const date = system.day();
+    const today = checkinToday();
+    const future = date > today;
+    const limit = checkinPlanEnd(today);
+    const monday = moment(date,dayFormat).startOf("isoWeek").format(dayFormat);
+    const days = Array.from({length:7},(_,i) => habitShift(monday,i)).filter(d => d <= limit);
+    const last = days.at(-1);
+    const week = checkinStats(system.goals,monday,last);
+    const counts = days.map((day,i) => week.days[i]?.planned ?? system.goals.filter(g => checkinDue(g,day)).length);
+    const planned = system.goals.filter(g => checkinDue(g,date));
+    const resting = system.goals.filter(g => checkinPeriod(g,date)?.cycle && !checkinDue(g,date));
+    const pending = planned.filter(g => !g.checks.includes(date));
+    const done = planned.length - pending.length;
+    const current = date === today;
+    const label = current ? "今天" : date === habitShift(today,-1) ? "昨天" : "周"+HABIT_DAYS[days.indexOf(date)];
+    const top = body.createDiv({cls:"sj-h-dayhead"});
+    const ring = top.createDiv({cls:"sj-h-ring"});
+    ring.style.setProperty("--sweep",(planned.length ? 100*done/planned.length : 0)+"%");
+    if (future && planned.length) habitIcon(ring,"calendar-days");
+    else ring.createSpan({text:planned.length ? done+"/"+planned.length : resting.length ? "休" : "—"});
+    const heading = top.createDiv();
+    const full = (date.slice(0,4) !== today.slice(0,4) ? date.slice(0,4)+"年" : "") + habitMD(date);
+    heading.createDiv({text:label+" · "+full});
+    heading.createEl("strong",{text:pending.length ? (future ? "计划 " : current ? "还剩 " : "可补打 ")+pending.length+" 项" :
+      planned.length ? "全部完成" : resting.length ? "休息日" : system.goals.length ? "没有安排" : "还没有目标"});
+    if (!current) habitButton(top,"回今天",null,() => this.choose(today),"sj-h-reset");
+
+    const nav = body.createDiv({cls:"sj-h-weeknav"});
+    habitArrow(nav,"上一周",-1,() => this.choose(habitShift(date,-7)),monday <= "1900-01-01");
+    const strip = nav.createDiv({cls:"sj-h-seven"});
+    days.forEach((day,i) => {
+      const item = habitButton(strip,day,null,() => this.choose(day),"sj-h-weekday",true);
+      item.createSpan({text:HABIT_DAYS[i]});
+      item.createEl("b",{text:String(Number(day.slice(8)))});
+      const stats = week.days[i];
+      const state = !counts[i] ? "" : day > today ? "planned" : stats.done === stats.planned ? "full" : stats.done ? "some" : day < today ? "miss" : "";
+      item.createEl("i",{cls:state ? "sj-h-"+state : ""});
+      item.setAttr("aria-pressed",String(day === date));
+      if (day === today) item.setAttr("aria-current","date");
+      if (stats?.planned) item.title = day+" · 已完成 "+stats.done+" / "+stats.planned;
+      else if (counts[i]) item.title = day+" · 计划 "+counts[i]+" 项";
+    });
+    const next = habitShift(date,7);
+    habitArrow(nav,"下一周",1,() => this.choose(next > limit ? limit : next),last >= limit);
+    if (!system.goals.length) {
+      const invite = body.createDiv({cls:"sj-h-empty"});
+      invite.createDiv({text:"添加一个目标，可以按周重复，也可以按天循环。"});
+      habitButton(invite,"新建目标","plus",() => system.addGoal(),"sj-h-primary");
+      return;
+    }
+    const list = this.mode === "list";
+    const toolbar = body.createDiv({cls:"sj-h-row sj-h-sideheading"});
+    toolbar.createEl("strong",{text:list ? (future ? "计划清单" : current ? "今日清单" : "当日清单") : habitMD(monday)+" – "+habitMD(last)});
+    habitButton(toolbar,list ? "周格" : "清单",list ? "grid-2x2" : "list-checks",() => {
+      this.mode = list ? "grid" : "list";
+      this.refresh();
+    },"sj-h-switch");
+    if (list) {
+      for (const g of pending) this.mark(body,g,date,true,days);
+      if (done) {
+        body.createDiv({cls:"sj-h-done",text:"已完成 · "+done});
+        for (const goal of planned) if (goal.checks.includes(date)) this.mark(body,goal,date,true,days);
+      }
+      if (resting.length) {
+        body.createDiv({cls:"sj-h-done",text:"按计划休息 · "+resting.length});
+        for (const goal of resting) {
+          const cycle = checkinPeriod(goal,date).cycle;
+          const until = cycle.active+cycle.rest-cycleOffset(cycle,date);
+          const row = body.createDiv({cls:future ? "sj-cycle-rest is-upcoming" : "sj-cycle-rest"});
+          magnetIcon(row,goal.magnet);
+          row.createSpan({text:goal.name});
+          row.createEl("small",{text:!current ? "休息" : until===1 ? "明天继续" : until+" 天后继续"});
+        }
+      } else if (!planned.length) body.createDiv({cls:"sj-h-empty",text:"这一天没有计划打卡的目标。"});
+    } else {
+      const goals = system.goals.filter(g => days.some(d => checkinDue(g,d)));
+      for (const goal of goals) {
+        const row = body.createDiv({cls:"sj-h-weekrow"});
+        row.style.setProperty("--habit",habitColor(system,goal));
+        const name = row.createSpan({cls:"sj-h-lanename"});
+        magnetIcon(name,goal.magnet);
+        name.createSpan({text:goal.name+(goal.archived ? " · 已归档" : "")});
+        const grid = row.createDiv({cls:"sj-h-seven"});
+        for (const day of days) this.mark(grid,goal,day,false,days);
+      }
+      if (!goals.length) body.createDiv({cls:"sj-h-empty",text:"这一周没有安排。"});
+    }
+    const caption = body.createDiv({cls:"sj-h-weekstats"});
+    const line = caption.createDiv({cls:"sj-h-row"});
+    const footer = body.createDiv({cls:"sj-h-footer"});
+    if (future) {
+      line.createEl("strong",{text:habitMD(monday)+" – "+habitMD(last)});
+      line.createSpan({text:"计划 "+counts.reduce((a,b)=>a+b,0)+" 次 · "+counts.filter(Boolean).length+" 天"});
+    } else {
+      line.createEl("strong",{text:(last >= today ? "本周" : "该周")+"完成率"});
+      line.createSpan({text:week.done+" / "+week.planned+" 次 · "+habitPercent(week)});
+      const track = caption.createDiv({cls:"sj-h-track"});
+      track.createSpan().style.width = week.planned ? habitPercent(week) : "0%";
+      caption.createSpan({text:"全勤 "+week.fullDays+" 天 · 最长连续 "+week.best+" 天"});
+      const write = habitButton(footer,"写入"+(current ? "今日" : full)+"日记","notebook-pen",() => system.writeDay(date),"sj-h-write");
+      write.disabled = !planned.length;
+      write.title = write.disabled ? "所选日期没有计划" : "更新 "+date+" 的打卡摘要，重复写入会覆盖原摘要。";
+    }
+    habitButton(footer,"查看报表","arrow-up-right",() => system.report("checkin"));
+    this.contentEl.scrollTop = scroll;
+    restoreHabitFocus(body,focus);
+  }
+
+  mark(parent,goal,date,list,days) {
+    const due = checkinDue(goal,date);
+    const done = goal.checks.includes(date);
+    const today = checkinToday();
+    const verb = !due ? "非计划日" : date > today ? "尚未到期" : done ? "取消打卡" : date < today ? "补打卡" : "打卡";
+    const title = date+" · "+goal.name+" · "+verb;
+    const toggle = event => {
+      if (event.detail>1) return;
+      return this.system.markGoal(goal,date,this);
+    };
+    const item = habitButton(parent,title,null,toggle,list ? "sj-h-task" : "sj-h-cell",true);
+    item.style.setProperty("--habit",habitColor(this.system,goal));
+    item.disabled = !due || date > today;
+    item.setAttr("aria-pressed",String(done));
+    if (list) {
+      magnetIcon(item,goal.magnet);
+      const name = item.createSpan();
+      name.createEl("b",{text:goal.name});
+      const plan = checkinPeriod(goal,date);
+      const frequency = goal.archived ? "已归档" : plan?.cycle || plan?.days.length ? checkinFrequency(plan.days,plan.cycle) : "原计划";
+      if (date > today) {
+        name.createEl("small",{text:frequency});
+        return;
+      }
+      const week = checkinStats([goal],days[0],days.at(-1));
+      name.createEl("small",{text:frequency+(days.at(-1) >= today ? " · 本周 " : " · 该周 ")+week.done+" / "+week.planned+" 次"});
+      const check = item.createSpan({cls:"sj-h-check"});
+      if (done) habitIcon(check,"check");
+    } else {
+      if (date === this.system.day()) item.setAttr("aria-current","date");
+      if (!due) item.addClass("sj-h-off");
+      if (done || !due) habitIcon(item,done ? "check" : "minus");
+    }
+  }
+}
+
+class JournalHistory extends ItemView {
+  constructor(leaf,system) {
+    super(leaf);
+    this.system = system;
+    this.plugin = system.plugin;
+    this.mode = "记录";
+    this.filter = "全部";
+    this.query = "";
+    this.day = "";
+    this.offset = 0;
+    this.limit = 20;
+    this.showDone = false;
+  }
+  getViewType() { return HISTORY_VIEW; }
+  getDisplayText() { return "速记回顾"; }
+  getIcon() { return "history"; }
+  async onOpen() {
+    this.plugin.panels.add(this);
+    this.contentEl.addClass("sj-history-view");
+    this.contentEl.empty();
+    const root = this.root = this.contentEl.createDiv({cls:"sj-root sj-history"});
+    const header = root.createDiv({cls:"sj-history-bar"});
+    const modes = header.createEl("nav",{cls:"sj-history-modes",attr:{"aria-label":"速记回顾"}});
+    this.modeButtons = new Map();
+    for (const [mode,label,icon] of [["记录","速记","history"],["问题","问题","lightbulb"],["项目","项目","layers"]]) {
+      this.modeButtons.set(mode,button(modes,label,() => {
+        this.mode = mode;
+        this.query = "";
+        this.search.value = "";
+        this.limit = 20;
+        this.drawFeed();
+      },{cls:"sj-mode",icon}));
+    }
+
+    const actions = header.createDiv({cls:"sj-history-modes"});
+    const calendar = button(actions,"记录日历",() => {
+      this.heat.hidden = !this.heat.hidden;
+      calendar.setAttr("aria-expanded",String(!this.heat.hidden));
+      if (!this.heat.hidden) this.drawHeat();
+    },{icon:"calendar-days",iconOnly:true});
+    button(actions,"翻一条旧记",() => this.reopenRecord(),{icon:"shuffle",iconOnly:true});
+    button(actions,"写速记",() => this.system.side("quick"),{icon:"square-pen"});
+    this.heat = root.createDiv({cls:"sj-calendar"});
+    this.heat.hidden = true;
+    const stream = root.createDiv({cls:"sj-stream"});
+    const feedHead = stream.createDiv({cls:"sj-feedhead"});
+    this.tabs = feedHead.createDiv({cls:"sj-tabs",attr:{"aria-label":"记录筛选"}});
+    this.tabButtons = new Map();
+    for (const name of ["全部","待办","已成笔记"]) {
+      this.tabButtons.set(name,button(this.tabs,name,() => {
+        this.filter = name; this.limit = 20; this.drawFeed();
+      },{cls:"sj-tab"}));
+    }
+    this.contextButton = button(feedHead,"新建问题",() => new SourceModal(this.plugin).open(),{icon:"plus"});
+    const searchWrap = feedHead.createDiv({cls:"sj-search"});
+    setIcon(searchWrap.createSpan(),"search");
+    this.search = searchWrap.createEl("input",{type:"search",attr:{placeholder:"搜索记录","aria-label":"搜索速记正文"}});
+    this.search.oninput = () => { this.query = this.search.value.trim().toLocaleLowerCase(); this.limit = 20; this.drawFeed(); };
+    this.feed = stream.createDiv({cls:"sj-feed"});
+    this.refresh();
+    this.registerInterval(window.setInterval(() => {
+      if (this.today !== moment().format(dayFormat)) this.refresh();
+    },60000));
+  }
+  async onClose() {
+    this.plugin.panels.delete(this);
+    this.contentEl.removeClass("sj-history-view");
+    this.contentEl.empty();
+  }
+  refresh() {
+    this.today = checkinToday();
+    this.entries = Array.from(this.plugin.pages.values()).flat().sort((a,b) =>
+      b.day.localeCompare(a.day) || b.time.localeCompare(a.time) || b.start - a.start);
+    this.uses = this.plugin.recordUseIndex();
+    this.quotedText = new Map();
+    for (const entry of this.entries) {
+      if (!entry.id) continue;
+      const key = entry.file.path + "#" + entry.id;
+      for (const use of this.uses.get(key) || []) {
+        if (!this.plugin.contexts.has(use.file.path)) continue;
+        const texts = this.quotedText.get(use.file.path) || [];
+        texts.push(entry.text);
+        this.quotedText.set(use.file.path,texts);
+      }
+    }
+    if (!this.heat.hidden) this.drawHeat();
+    this.drawFeed();
+  }
+  drawHeat() {
+    this.heat.empty();
+    const counts = new Map();
+    for (const item of this.entries) counts.set(item.day,(counts.get(item.day) || 0) + 1);
+    const start = moment().startOf("isoWeek").subtract(11 + this.offset, "weeks");
+    const end = start.clone().add(83,"days");
+    const top = this.heat.createDiv({cls:"sj-heathead"});
+    top.createSpan({cls:"sj-section-title",text:"记录日历"});
+    const nav = top.createDiv({cls:"sj-heatnav"});
+    const changeWeeks = direction => {
+      this.offset += direction;
+      this.day = "";
+      this.refresh();
+    };
+    const prev = button(nav,"更早十二周",() => changeWeeks(12),{icon:"chevron-left",iconOnly:true});
+    nav.createSpan({text:start.format("YY.MM.DD") + " – " + (end.isAfter(moment()) ? moment() : end).format("MM.DD")});
+    const next = button(nav,"更近十二周",() => changeWeeks(-12),{icon:"chevron-right",iconOnly:true});
+    next.disabled = this.offset === 0;
+    prev.title = "查看前十二周";
+    const grid = this.heat.createDiv({cls:"sj-heat-grid"});
+    for (let d=0; d<7; d++) grid.createSpan({cls:"sj-weekday",text:["一","","三","","五","","日"][d]});
+    for (let i=0; i<84; i++) {
+      const date = start.clone().add(i,"days").format(dayFormat);
+      const n = counts.get(date) || 0;
+      const label = date + " · " + n + " 条";
+      const cell = grid.createEl("button",{cls:"sj-cell", attr:{type:"button",title:label,"aria-label":label,"aria-pressed":String(this.day === date)}});
+      cell.dataset.level = n === 0 ? 0 : n === 1 ? 1 : n < 4 ? 2 : n < 7 ? 3 : 4;
+      cell.classList.toggle("is-today",date === this.today);
+      cell.disabled = date > this.today;
+      cell.onclick = () => {
+        this.query = ""; this.search.value = "";
+        this.mode = "记录";
+        this.filter = "全部";
+        this.day = this.day === date ? "" : date;
+        this.limit = 20;
+        if (!this.heat.hidden) this.drawHeat();
+        this.drawFeed();
+      };
+    }
+    const info = this.heat.createDiv({cls:"sj-legend"});
+    info.createSpan({text:"少"});
+    for (let i=0;i<5;i++) info.createSpan({cls:"sj-swatch"}).dataset.level = i;
+    info.createSpan({text:"多"});
+  }
+  reopenRecord() {
+    const older = this.entries.filter(r => r.day < this.today);
+    const pool = older.length ? older : this.entries;
+    const candidates = pool.length > 1 ? pool.filter(r => r !== this.lastRevisit) : pool;
+    const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+    if (!chosen) return;
+    this.lastRevisit = chosen;
+    this.mode = "记录";
+    this.filter = "全部";
+    this.day = chosen.day;
+    this.query = ""; this.search.value = "";
+    const weeksAgo = moment(this.today,dayFormat).startOf("isoWeek").diff(moment(chosen.day,dayFormat).startOf("isoWeek"),"weeks");
+    this.offset = Math.max(0,Math.floor(weeksAgo/12)*12);
+    const dayEntries = this.entries.filter(r => r.day === chosen.day);
+    const index = dayEntries.indexOf(chosen);
+    this.limit = Math.max(20,index+1);
+    if (!this.heat.hidden) this.drawHeat();
+    this.drawFeed();
+    const card = this.feed.querySelectorAll(".sj-entry")[index];
+    if (card) {
+      card.classList.add("sj-revisited");
+      card.scrollIntoView({block:"nearest"});
+      card.focus({preventScroll:true});
+    }
+  }
+  drawContexts() {
+    const pages = [...this.plugin.contexts.values()].filter(p => p.kind === this.mode &&
+      [p.file.basename,p.text,...(this.quotedText.get(p.file.path) || [])].some(text => text.toLocaleLowerCase().includes(this.query)));
+    pages.sort((a,b) => b.file.stat.mtime - a.file.stat.mtime);
+    if (!pages.length) this.feed.createEl("p",{cls:"sj-empty",text:this.query ? "没有找到匹配的页面。" :
+      this.mode === "问题" ? "可以从一条速记中选择「引用到…」，也可以直接新建问题。" : "类型为「项目」的笔记会自动汇集到这里。"});
+    for (const page of pages.slice(0,this.limit)) {
+      const card = this.feed.createEl("article",{cls:"sj-page-card"});
+      button(card,page.file.basename,() => this.plugin.app.workspace.getLeaf("tab").openFile(page.file),{cls:"sj-page-title"});
+      const project = page.kind === "项目";
+      if (page.latest) card.createEl("p",{cls:"sj-page-excerpt",text:(project ? "上次进展　" : "最近判断　") + plainExcerpt(page.latest)});
+      if (project && page.next) card.createEl("p",{cls:"sj-next",text:"下一步　" + page.next});
+      const actions = card.createDiv({cls:"sj-actions"});
+      const action = project ? "记进展" : "补判断";
+      button(actions,action,() => new ContinueModal(this.plugin,action,page).open(),{icon:"pencil"});
+      button(actions,"引用速记",() => new RecordPicker(this.plugin,page.file).open(),{icon:"quote"});
+      if (project) button(actions,"更新下一步",() => new ContinueModal(this.plugin,"更新下一步",page).open(),{icon:"arrow-right"});
+    }
+    if (pages.length > this.limit) button(this.feed,"查看更多",() => { this.limit += 20; this.drawFeed(); },{cls:"sj-more"});
+  }
+  drawFeed() {
+    if (this.renderer) this.removeChild(this.renderer);
+    this.renderer = this.addChild(new Component());
+    this.feed.empty();
+    for (const [mode,b] of this.modeButtons) b.setAttr("aria-pressed",String(this.mode === mode));
+    this.root.dataset.mode = this.mode;
+    this.tabs.hidden = this.mode !== "记录";
+    this.contextButton.hidden = this.mode !== "问题";
+    const searchLabel = this.mode === "记录" ? "搜索记录" : "搜索" + this.mode + "正文";
+    this.search.placeholder = searchLabel;
+    this.search.setAttr("aria-label",searchLabel);
+    if (this.mode !== "记录") {
+      this.drawContexts();
+      return;
+    }
+    for (const [name,b] of this.tabButtons) {
+      b.classList.toggle("is-active", name === this.filter);
+      b.setAttr("aria-pressed",String(name === this.filter));
+    }
+    if (this.day) button(this.feed,this.day + " ×",() => { this.day = ""; this.refresh(); },{cls:"sj-filter-date"});
+    if (this.filter === "待办") {
+      const toggle = this.feed.createEl("label",{cls:"sj-task sj-done-toggle"});
+      const box = toggle.createEl("input",{type:"checkbox"});
+      box.checked = this.showDone;
+      box.onchange = () => { this.showDone = box.checked; this.drawFeed(); };
+      toggle.createSpan({text:"包括已完成"});
+    }
+    const list = this.entries.filter(r => (!this.day || r.day === this.day) && (!this.query || r.text.toLocaleLowerCase().includes(this.query)) &&
+      (this.filter === "全部" || (this.filter === "待办" ? r.task && (!r.done || this.showDone) : this.plugin.links.has(r.id))));
+    if (!list.length) {
+      const empty = !this.plugin.ready ? "正在读取日记…" : this.query ? "没有找到匹配的记录。" : this.day ? "这一天没有符合条件的记录。" : this.filter === "待办" ? "当前没有符合条件的待办。" : this.filter === "已成笔记" ? "从一条速记中选择「转笔记」，就能在这里回看。" : "第一条速记会出现在这里。";
+      this.feed.createEl("p",{text:empty,cls:"sj-empty"});
+      return;
+    }
+    let lastDay;
+    for (const item of list.slice(0,this.limit)) {
+      if (lastDay !== item.day) {
+        lastDay = item.day;
+        const heading = this.feed.createDiv({cls:"sj-day"});
+        heading.createSpan({text:item.day === this.today ? "今天" : moment(item.day,dayFormat).format("M 月 D 日")});
+        heading.createEl("time",{text:item.day});
+      }
+      const card = this.feed.createEl("article",{cls:"sj-entry",attr:{tabindex:"-1"}});
+      const meta = card.createDiv({cls:"sj-meta"});
+      meta.createEl("time",{text:item.time || "日记"});
+      if (item.task) {
+        const check = meta.createEl("label",{cls:"sj-task"});
+        const cb = check.createEl("input",{type:"checkbox",attr:{"aria-label":"完成待办"}});
+        cb.checked = item.done;
+        cb.onchange = async () => {
+          cb.disabled = true;
+          try { await this.plugin.task(item, cb.checked); }
+          catch (e) { cb.checked = !cb.checked; report(e); }
+          finally { cb.disabled = false; }
+        };
+        check.createSpan({text:item.done ? "已完成" : "待办"});
+      }
+      const body = card.createDiv({cls:"sj-text"});
+      MarkdownRenderer.render(this.plugin.app,item.text,body,item.file.path,this.renderer).catch(report);
+      for (const usage of (this.uses.get(item.file.path + "#" + item.id) || [])) {
+        const uses = card.querySelector(".sj-uses") || card.createDiv({cls:"sj-uses"});
+        button(uses,usage.label,() => this.plugin.app.workspace.openLinkText(usage.file.path + usage.anchor,item.file.path,true),{icon:"link-2"});
+      }
+      const actions = card.createDiv({cls:"sj-actions"});
+      button(actions,"引用到…",() => new SourceModal(this.plugin,item).open(),{icon:"quote"});
+      button(actions,"今天再想",() => new ContinueModal(this.plugin,"今天再想",item).open(),{icon:"message-square-plus"});
+      const note = this.plugin.links.get(item.id);
+      if (note) button(actions,"打开笔记",() => this.plugin.app.workspace.getLeaf("tab").openFile(note),{icon:"notebook-pen"});
+      button(actions,"更多",ev => {
+        const menu = new Menu();
+        const action = (label,icon,fn) => menu.addItem(option => option.setTitle(label).setIcon(icon).onClick(() => Promise.resolve().then(fn).catch(report)));
+        action("复制原话链接","link",async () => {
+          const source = await this.plugin.serialize(() => this.plugin.ensureAnchor(item));
+          const target = source.file.path.slice(0,-3);
+          await this.root.ownerDocument.defaultView.navigator.clipboard.writeText("[[" + target + "#^" + source.id + "|" + source.day + " 原话]]");
+          new Notice("已复制，可粘贴到任意笔记",1500);
+        });
+        if (!note) action("转成独立笔记","notebook-pen",() => new NoteTitle(this.plugin,item).open());
+        if (!item.task) action("转待办","list-todo",() => this.plugin.task(item,false));
+        action("编辑原话","pencil",() => new EditRecord(this.plugin,item).open());
+        action("打开原文","arrow-up-right",() => this.plugin.app.workspace.openLinkText(item.file.path + (item.id ? "#^" + item.id : ""), "", true));
+        menu.showAtMouseEvent(ev);
+      },{icon:"ellipsis"});
+    }
+    if (list.length > this.limit) button(this.feed,"查看更多",() => { this.limit += 20; this.drawFeed(); },{cls:"sj-more"});
+  }
+}
+const BROWSER_SETTINGS = "roadmap-journal:folder-browser";
+const FILTERS = {all:"全部", pinned:"已置顶", tagged:"有标签", untagged:"无标签"};
+const SORTS = {
+  modified:"最近更新", oldest:"最早更新", created:"最新创建",
+  first:"最早创建", title:"标题 A → Z", reverse:"标题 Z → A"
+};
+const VIEWS = {cards:"摘要卡片", compact:"紧凑列表"};
+const fileCollator = new Intl.Collator("zh-CN", {numeric:true,sensitivity:"base"});
+const PAGE_SIZE = 60;
+
+function folderNotes(folder, recursive) {
+  const pending = [folder];
+  const notes = [];
+  while (pending.length) {
+    for (const child of pending.pop().children) {
+      if (child instanceof TFolder) {
+        if (recursive) pending.push(child);
+      } else if (child instanceof TFile && child.extension.toLowerCase() === "md") {
+        notes.push(child);
+      }
+    }
+  }
+  return notes;
+}
+
+function compareNotes(a, b, sort) {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  const titles = () => fileCollator.compare(a.file.basename,b.file.basename) ||
+    fileCollator.compare(a.file.path,b.file.path);
+  switch (sort) {
+    case "oldest": return a.file.stat.mtime - b.file.stat.mtime || titles();
+    case "created": return b.file.stat.ctime - a.file.stat.ctime || titles();
+    case "first": return a.file.stat.ctime - b.file.stat.ctime || titles();
+    case "title": return titles();
+    case "reverse": return -titles();
+    default: return b.file.stat.mtime - a.file.stat.mtime || titles();
+  }
+}
+
+// Strip markup for display only. Search the original Markdown as well, including URLs.
+function noteSummary(text, title) {
+  const body = text
+    .replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,"")
+    .replace(/^\s*#\s+([^\n]+)\n?/, (heading,name) => name.trim() === title ? "" : heading);
+  return plainExcerpt(body
+    .replace(/^(?:\x60{3,}|~{3,})(?:roadmap-journal|dataview(?:js)?|base|query)\b[^\n]*\n[\s\S]*?^(?:\x60{3,}|~{3,})[ \t]*$/gm,"")
+    .replace(/%%[\s\S]*?%%|<!--[\s\S]*?-->/g," ")
+    .replace(/^ *(?:#{1,6} +|> *|[-*+] +(?:\[[ xX]\] *)?|\x60{3,}.*$|~{3,}.*$)/gm,"")
+    .replace(/\s\^[\w-]+(?=\s*$)/gm,"")
+    .replace(/!?\[([^\]\n]*)\]\([^)]+\)/g,"$1")
+    .replace(/(\*\*|~~|\x60)/g,""));
+}
+
+function matchSummary(text, terms) {
+  const lower = text.toLocaleLowerCase();
+  const offset = terms.map(t => lower.indexOf(t)).find(n => n >= 0) || 0;
+  const start = Math.max(0,offset-24);
+  return (start ? "…" : "") + text.slice(start,start+260);
+}
+
+function listedDate(ms, now) {
+  const date = moment(ms);
+  if (date.isSame(now,"day")) return date.format("HH:mm");
+  return date.format(date.isSame(now,"year") ? "M月D日" : "YYYY/M/D");
+}
+
+function notePath(folder,name) {
+  return folder.isRoot() ? name : folder.path + "/" + name;
+}
+
+function checkNote(app,file,path = file.path) {
+  if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md" ||
+      file.path !== path || app.vault.getAbstractFileByPath(path) !== file) {
+    throw Error("笔记已移动或不存在，请重新选择：" + path);
+  }
+}
+
+async function ensureAvailable(vault,path) {
+  if (vault.getAbstractFileByPath(path) || await vault.adapter.exists(path)) {
+    throw Error("已有同名文件，请换个名字或文件夹：" + path);
+  }
+}
+
+class RenameNote extends Modal {
+  constructor(app,file) {
+    super(app);
+    this.file = file;
+    this.path = file.path;
+  }
+  onOpen() {
+    this.setTitle("重命名笔记");
+    const form = this.contentEl.createEl("form",{cls:"sj-b-dialog"});
+    const input = form.createEl("input",{type:"text",attr:{"aria-label":"笔记名称",required:"true"}});
+    input.value = this.file.basename;
+    form.createDiv({cls:"sj-b-hint",text:"保存在原文件夹，扩展名保留为 .md"});
+    const foot = form.createDiv({cls:"modal-button-container"});
+    button(foot,"取消",() => this.close());
+    const save = foot.createEl("button",{text:"重命名",cls:"mod-cta",attr:{type:"submit"}});
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (save.disabled) return;
+      save.disabled = true;
+      try {
+        const name = input.value.trim().replace(/\.md$/i,"").trim();
+        if (!name || /[\x00-\x1f<>:"/\\|?*]|^[.]|[.]$/.test(name) ||
+            /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) {
+          throw Error("请输入有效的笔记名称，不能包含路径或特殊文件名字符");
+        }
+        checkNote(this.app,this.file,this.path);
+        const next = notePath(this.file.parent,name + "." + this.file.extension);
+        if (next !== this.path) {
+          await ensureAvailable(this.app.vault,next);
+          checkNote(this.app,this.file,this.path);
+          await this.app.fileManager.renameFile(this.file,next);
+        }
+        this.close();
+      } catch (err) { report(err); save.disabled = false; }
+    };
+    input.focus();
+    input.select();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class MoveNotes extends FuzzySuggestModal {
+  constructor(browser,files) {
+    super(browser.app);
+    this.browser = browser;
+    this.files = files;
+    this.setPlaceholder("把 " + files.length + " 篇笔记移动到…");
+  }
+  getItems() {
+    return this.app.vault.getAllFolders(true).filter(folder => this.files.some(file => file.parent !== folder));
+  }
+  getItemText(folder) { return folder.isRoot() ? "/  根目录" : folder.path; }
+  onChooseItem(folder) {
+    this.browser.moveNotes(this.files,folder).catch(report);
+  }
+}
+
+class TrashNotes extends Modal {
+  constructor(browser,files) {
+    super(browser.app);
+    this.browser = browser;
+    this.targets = files.map(file => ({file,path:file.path}));
+  }
+  onOpen() {
+    const count = this.targets.length;
+    this.setTitle(count === 1 ? "删除这篇笔记？" : "删除这 " + count + " 篇笔记？");
+    const body = this.contentEl.createDiv({cls:"sj-b-dialog"});
+    const paths = body.createDiv({cls:"sj-b-paths"});
+    for (const {path} of this.targets) paths.createDiv({text:path});
+    body.createDiv({cls:"sj-b-hint",text:"笔记会移到当前仓库的 .trash 文件夹，可从那里找回。"});
+    const foot = body.createDiv({cls:"modal-button-container"});
+    const cancel = button(foot,"取消",() => this.close());
+    const remove = button(foot,"移到回收站",async () => {
+      for (const {file,path} of this.targets) checkNote(this.app,file,path);
+      this.close();
+      await this.browser.runBatch(this.targets,"移到回收站",({file}) => this.app.vault.trash(file,false));
+    },{cls:"mod-warning"});
+    remove.setAttr("aria-label","确认移到回收站");
+    cancel.focus();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class FolderBrowser extends Component {
+  constructor(plugin) {
+    super();
+    this.plugin = plugin;
+    this.app = plugin.app;
+    this.filter = "all";
+    this.query = "";
+    this.limit = PAGE_SIZE;
+    this.revision = 0;
+    this.content = new Map();
+    this.cards = new Map();
+    this.selected = new Set();
+    this.operating = false;
+    const saved = this.app.loadLocalStorage(BROWSER_SETTINGS) || {};
+    this.options = {
+      view: Object.hasOwn(VIEWS,saved.view) ? saved.view : "cards",
+      sort: Object.hasOwn(SORTS,saved.sort) ? saved.sort : "modified",
+      recursive: saved.recursive !== false,
+      foldersOnly: saved.foldersOnly !== false,
+      width: Number.isFinite(saved.width) ? saved.width : 332
+    };
+    this.pins = new Set(Array.isArray(saved.pins) ? saved.pins : []);
+    this.previousPath = saved.folder || "";
+    this.restore = Boolean(saved.open || this.previousPath);
+    this.collapsed = !saved.open;
+    this.scrollTop = 0;
+  }
+
+  persist() {
+    this.app.saveLocalStorage(BROWSER_SETTINGS,{
+      ...this.options, pins:[...this.pins], folder:this.previousPath, open:Boolean(this.folder && !this.collapsed)
+    });
+  }
+
+  onload() {
+    const {workspace,vault,metadataCache} = this.app;
+    this.plugin.addCommand({
+      id:"folder-browser", name:"打开或收起文件夹笔记列表",
+      callback:() => {
+        if (this.folder) return this.collapsed ? this.open(this.folder) : this.collapse();
+        const last = this.previousPath && vault.getAbstractFileByPath(this.previousPath);
+        this.open(last instanceof TFolder ? last : workspace.getActiveFile()?.parent || vault.getRoot());
+      }
+    });
+    this.registerEvent(workspace.on("file-menu",(menu,file) => {
+      if (file instanceof TFolder) menu.addItem(item => item.setTitle("在中栏查看笔记")
+        .setIcon("panel-left-open").onClick(() => this.open(file)));
+    }));
+    this.registerDomEvent(document,"click",e => this.onFolderClick(e),{capture:true});
+    this.registerDomEvent(document,"pointerdown",e => {
+      if (this.menu && !this.menu.hidden && !this.menu.contains(e.target) && !this.more.contains(e.target)) this.hideMenu();
+    },{capture:true});
+    this.registerEvent(workspace.on("file-open",file => this.highlightFile(file,true)));
+    this.registerEvent(workspace.on("layout-change",() => {
+      if (this.folder) {
+        this.placePanel();
+        this.highlightFolder();
+      }
+    }));
+    for (const event of ["create","modify","delete","rename"]) {
+      this.registerEvent(vault.on(event,(file,oldPath) => this.fileChanged(event,file,oldPath)));
+    }
+    this.registerEvent(metadataCache.on("changed",file => {
+      if (this.includes(file.path)) this.schedule(false,80);
+    }));
+    this.registerEvent(metadataCache.on("resolved",() => {
+      if (this.folder) this.schedule(false,80);
+    }));
+    this.registerInterval(window.setInterval(() => {
+      if (this.folder && this.lastDay !== moment().format(dayFormat)) this.schedule();
+    },60000));
+    workspace.onLayoutReady(() => {
+      if (!this.plugin.live || !this.restore || this.folder) return;
+      const folder = vault.getAbstractFileByPath(this.previousPath);
+      if (folder instanceof TFolder) this.open(folder,this.collapsed);
+    });
+  }
+
+  onunload() {
+    this.teardown();
+  }
+
+  onFolderClick(e) {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const row = e.target.closest?.('.workspace-leaf-content[data-type="file-explorer"] .nav-folder-title[data-path]');
+    if (!row || e.target.closest("input,textarea,[contenteditable=true],button,.collapse-icon,.nav-folder-collapse-indicator")) return;
+    const folder = this.app.vault.getAbstractFileByPath(row.dataset.path);
+    if (folder instanceof TFolder) this.open(folder);
+  }
+
+  open(folder, collapsed = false) {
+    if (!this.panel) this.build();
+    const switched = folder !== this.folder;
+    const resuming = this.collapsed && !collapsed && !switched;
+    this.folder = folder;
+    this.previousPath = folder.path;
+    this.collapsed = collapsed;
+    if (!this.placePanel()) {
+      this.close();
+      new Notice("请在 Obsidian 主窗口中打开笔记列表");
+      return;
+    }
+    this.actionsMenu?.hide();
+    this.hideMenu();
+    this.highlightFolder();
+    if (switched) {
+      this.scrollTop = 0;
+      this.clearSelection();
+      this.clearFilters();
+      this.content.clear();
+      this.cards.clear();
+      this.list.empty();
+      this.chips.empty();
+      this.count.setText("正在读取笔记…");
+    }
+    if (resuming) this.list.scrollTop = this.scrollTop;
+    this.persist();
+    this.schedule(switched);
+  }
+
+  // Keep the rendered list and filter controls alive while reading in the editor.
+  collapse() {
+    if (!this.folder || this.collapsed) return;
+    this.clearSelection();
+    this.scrollTop = this.list.scrollTop;
+    this.collapsed = true;
+    this.revision++;
+    this.afterSearch = null;
+    clearTimeout(this.refreshTimer);
+    this.actionsMenu?.hide();
+    this.hideMenu();
+    this.placePanel();
+    this.highlightFolder();
+    this.persist();
+  }
+
+  close() {
+    this.teardown();
+    this.persist();
+  }
+
+  teardown() {
+    this.actionsMenu?.hide();
+    this.selected.clear();
+    this.reopen?.remove();
+    this.folder = null;
+    this.revision++;
+    this.afterSearch = null;
+    clearTimeout(this.refreshTimer);
+    this.observer?.disconnect();
+    this.list?.empty();
+    this.panel?.remove();
+    this.panel = null;
+    this.menu = null;
+    this.cards.clear();
+    this.content.clear();
+    this.highlightFolder();
+  }
+
+  // Keep the list outside the tab groups so opening an editor never replaces the list.
+  placePanel() {
+    const root = this.app.workspace.containerEl.querySelector(".workspace-split.mod-root");
+    if (!root?.parentElement) return false;
+    if (root.previousElementSibling !== this.panel) {
+      root.before(this.panel);
+      this.observer.disconnect();
+      this.observer.observe(root.parentElement);
+      this.observer.observe(root);
+    }
+    this.panel.classList.toggle("sj-b-collapsed",this.collapsed);
+    if (this.collapsed) {
+      // Place this before the tab strip, outside its scroll area and next to
+      // the built-in sidebar toggle. Keep a narrow fallback for hidden tab bars.
+      const tabs = [...root.querySelectorAll(".workspace-tab-header-container > .workspace-tab-header-container-inner")]
+        .find(strip => strip.parentElement.offsetHeight > 0);
+      this.reopen.title = "展开笔记列表 · " + (this.folder.isRoot() ? this.app.vault.getName() : this.folder.name);
+      this.reopen.setAttr("aria-label",this.reopen.title);
+      if (tabs) {
+        if (tabs.previousElementSibling !== this.reopen) tabs.before(this.reopen);
+      } else if (this.reopen.parentElement !== this.panel) this.panel.prepend(this.reopen);
+      this.panel.hidden = Boolean(tabs);
+    } else {
+      this.reopen.remove();
+      this.panel.hidden = false;
+    }
+    this.resize();
+    return true;
+  }
+
+  resize() {
+    if (!this.panel?.isConnected || this.collapsed) return;
+    const editor = this.panel.nextElementSibling;
+    const space = this.panel.offsetWidth + (editor?.offsetWidth || 0);
+    const maximum = Math.max(210,Math.min(620,space-340));
+    const width = Math.round(Math.max(210,Math.min(maximum,this.options.width)));
+    this.panel.style.width = width + "px";
+    this.divider.setAttr("aria-valuenow",String(width));
+    this.divider.setAttr("aria-valuemax",String(Math.round(maximum)));
+  }
+
+  highlightFolder() {
+    const explorer = this.app.workspace.containerEl;
+    explorer.classList.toggle("sj-browsing-folders",Boolean(this.folder && !this.collapsed && this.options.foldersOnly));
+    for (const row of explorer.querySelectorAll('.nav-folder-title.sj-folder-current')) row.removeClass("sj-folder-current");
+    if (!this.folder || this.collapsed) return;
+    const selector = '.workspace-leaf-content[data-type="file-explorer"] .nav-folder-title[data-path="' + CSS.escape(this.folder.path) + '"]';
+    for (const row of explorer.querySelectorAll(selector)) row.addClass("sj-folder-current");
+  }
+
+  includes(path) {
+    if (!this.folder || !path) return false;
+    const prefix = this.folder.isRoot() ? "" : this.folder.path + "/";
+    return path.startsWith(prefix) && (this.options.recursive || !path.slice(prefix.length).includes("/"));
+  }
+
+  fileChanged(event,file,oldPath) {
+    const removed = event === "delete";
+    const previous = removed ? file.path : oldPath;
+    this.content.delete(file);
+    if (previous) {
+      const under = path => path === previous || path.startsWith(previous + "/");
+      let changed = false;
+      for (const path of [...this.pins]) {
+        if (!under(path)) continue;
+        this.pins.delete(path);
+        if (!removed) this.pins.add(file.path + path.slice(previous.length));
+        changed = true;
+      }
+      if (under(this.previousPath)) {
+        this.previousPath = removed ? "" : file.path + this.previousPath.slice(previous.length);
+        if (removed && this.folder) return this.close();
+        changed = true;
+      }
+      if (changed) this.persist();
+    }
+    if (!this.folder) return;
+    if (file instanceof TFolder || this.includes(file.path) || this.includes(oldPath)) {
+      this.schedule(false,80);
+      if (file instanceof TFolder) {
+        if (this.collapsed) this.placePanel();
+        this.highlightFolder();
+      }
+    }
+  }
+
+  build() {
+    this.panel = document.createElement("aside");
+    this.panel.className = "sj-browser";
+    this.panel.setAttr("aria-label","文件夹笔记列表");
+    this.reopen = button(this.panel,"展开笔记列表",() => this.open(this.folder),
+      {cls:"sj-b-reopen",icon:"panel-left-open",iconOnly:true});
+    const header = this.panel.createDiv({cls:"sj-b-head"});
+    const top = header.createDiv({cls:"sj-b-top"});
+    this.title = top.createEl("strong");
+    button(top,"收起笔记列表",() => this.collapse(),{cls:"sj-b-icon",icon:"panel-left-close",iconOnly:true});
+    this.count = header.createDiv({cls:"sj-b-count",attr:{"aria-live":"polite"}});
+    const tools = header.createDiv({cls:"sj-b-tools"});
+    const search = tools.createDiv({cls:"sj-b-search"});
+    setIcon(search.createSpan(),"search");
+    this.search = search.createEl("input",{type:"text",attr:{"aria-label":"在当前文件夹搜索标题、正文或标签",placeholder:"搜索笔记",spellcheck:"false"}});
+    this.clear = button(search,"清除搜索",() => {
+      this.search.value = "";
+      this.search.oninput();
+      this.search.focus();
+    },{cls:"sj-b-icon",icon:"x",iconOnly:true});
+    this.search.oninput = () => {
+      this.query = this.search.value.trim().toLocaleLowerCase();
+      this.clear.hidden = !this.search.value;
+      this.schedule(true,110);
+    };
+    this.search.onkeydown = e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "ArrowDown" || e.key === "Enter") {
+        e.preventDefault();
+        const first = this.list.querySelector(".sj-b-open");
+        if (this.busy) {
+          this.afterSearch = e.key;
+        } else if (e.key === "Enter") first?.click();
+        else first?.focus();
+      }
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        this.clearFilters();
+        this.schedule(true);
+      }
+    };
+    this.more = button(tools,"筛选、排序和视图",() => {
+      if (this.menu.hidden) this.showMenu();
+      else this.hideMenu();
+    },{cls:"sj-b-icon sj-b-more",icon:"ellipsis",iconOnly:true});
+    this.more.setAttr("aria-expanded","false");
+    this.chips = header.createDiv({cls:"sj-b-chips"});
+    this.selectionBar = header.createDiv({cls:"sj-b-selection"});
+    this.selectionBar.hidden = true;
+    this.selectionCount = this.selectionBar.createSpan({attr:{"aria-live":"polite"}});
+    button(this.selectionBar,"移动所选笔记",() => new MoveNotes(this,[...this.selected]).open(),
+      {cls:"sj-b-icon",icon:"folder-input",iconOnly:true});
+    button(this.selectionBar,"删除所选笔记",() => new TrashNotes(this,[...this.selected]).open(),
+      {cls:"sj-b-icon sj-b-warning",icon:"trash-2",iconOnly:true});
+    button(this.selectionBar,"取消选择",() => this.clearSelection(),
+      {cls:"sj-b-icon",icon:"x",iconOnly:true});
+    this.menu = this.panel.createDiv({cls:"sj-b-menu"});
+    this.menu.hidden = true;
+    this.panel.onkeydown = e => {
+      if (e.key === "Escape" && !this.menu.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.hideMenu();
+        this.more.focus();
+      } else if (e.key === "Escape" && this.selected.size) {
+        e.stopPropagation();
+        this.clearSelection();
+      }
+    };
+    this.list = this.panel.createDiv({cls:"sj-b-list",attr:{role:"list","aria-label":"笔记"}});
+    this.list.onkeydown = e => {
+      const row = e.target.closest(".sj-b-row");
+      if (!row || !["ArrowUp","ArrowDown"].includes(e.key)) return;
+      e.preventDefault();
+      const next = e.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling;
+      if (next) (next.querySelector(".sj-b-open") || next).focus();
+      else if (e.key === "ArrowUp") this.search.focus();
+    };
+    this.divider = this.panel.createDiv({cls:"sj-b-divider",attr:{
+      role:"separator",tabindex:"0","aria-label":"调整笔记列表宽度","aria-orientation":"vertical","aria-valuemin":"210"
+    }});
+    this.observer = new ResizeObserver(() => this.resize());
+    this.wireDivider();
+  }
+
+  wireDivider() {
+    const bar = this.divider;
+    let left;
+    const change = width => {
+      this.options.width = Math.max(210,Math.min(620,width));
+      this.resize();
+    };
+    bar.onpointerdown = e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      left = this.panel.getBoundingClientRect().left;
+      bar.setPointerCapture(e.pointerId);
+    };
+    bar.onpointermove = e => {
+      if (bar.hasPointerCapture(e.pointerId)) change(e.clientX-left);
+    };
+    bar.onlostpointercapture = () => this.persist();
+    bar.ondblclick = () => { change(332); this.persist(); };
+    bar.onkeydown = e => {
+      if (!["ArrowLeft","ArrowRight"].includes(e.key)) return;
+      e.preventDefault();
+      change(this.panel.offsetWidth + (e.key === "ArrowLeft" ? -16 : 16));
+      this.persist();
+    };
+  }
+
+  hideMenu() {
+    this.menu.hidden = true;
+    this.more.setAttr("aria-expanded","false");
+  }
+
+  showMenu() {
+    this.menu.empty();
+    const top = this.more.getBoundingClientRect().bottom - this.panel.getBoundingClientRect().top + 6;
+    this.menu.style.top = top + "px";
+    this.menu.style.maxHeight = "calc(100% - " + (top + 10) + "px)";
+    this.menu.hidden = false;
+    this.more.setAttr("aria-expanded","true");
+    const field = (label,choices,current,change) => {
+      const row = this.menu.createEl("label",{cls:"sj-b-option"});
+      row.createSpan({text:label});
+      const select = row.createEl("select",{attr:{"aria-label":label}});
+      for (const [value,text] of Object.entries(choices)) select.createEl("option",{text,attr:{value}});
+      select.value = current;
+      select.onchange = () => {
+        change(select.value);
+        this.persist();
+        this.schedule(true);
+      };
+      return select;
+    };
+    const toggle = (label,key) => {
+      const row = this.menu.createEl("label",{cls:"sj-b-option"});
+      row.createSpan({text:label});
+      const box = row.createEl("input",{type:"checkbox"});
+      box.checked = this.options[key];
+      box.onchange = () => {
+        this.options[key] = box.checked;
+        this.persist();
+        if (key === "foldersOnly") this.highlightFolder();
+        else this.schedule(true);
+      };
+    };
+    const first = field("筛选",FILTERS,this.filter,value => { this.filter = value; });
+    field("排序",SORTS,this.options.sort,value => { this.options.sort = value; });
+    field("视图",VIEWS,this.options.view,value => { this.options.view = value; });
+    this.menu.createDiv({cls:"sj-b-separator"});
+    toggle("包含子文件夹","recursive");
+    toggle("左栏收起笔记文件","foldersOnly");
+    first.focus();
+  }
+
+  clearFilters() {
+    this.filter = "all";
+    this.query = "";
+    this.search.value = "";
+    this.clear.hidden = true;
+    this.hideMenu();
+  }
+
+  schedule(reset = false, delay = 0) {
+    if (!this.folder || this.collapsed) return;
+    const revision = ++this.revision;
+    this.busy = true;
+    if (reset) {
+      this.clearSelection();
+      this.limit = PAGE_SIZE;
+      this.afterSearch = null;
+      this.list.scrollTop = 0;
+    }
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer = setTimeout(() => {
+      this.refresh(revision).catch(err => {
+        if (revision !== this.revision) return;
+        this.busy = false;
+        this.count.setText("无法加载笔记");
+        report(err);
+      });
+    },delay);
+  }
+
+  async read(file) {
+    const {mtime,size} = file.stat;
+    const cached = this.content.get(file);
+    if (cached?.mtime === mtime && cached.size === size) return cached;
+    try {
+      const source = await this.app.vault.cachedRead(file);
+      const result = {mtime,size,summary:noteSummary(source,file.basename),raw:source.toLocaleLowerCase()};
+      if (this.folder && this.includes(file.path) && size < 250000) {
+        if (this.content.size >= 160) this.content.delete(this.content.keys().next().value);
+        this.content.set(file,result);
+      }
+      return result;
+    } catch {
+      return {summary:"暂时无法读取正文",raw:"",failed:true};
+    }
+  }
+
+  async refresh(revision) {
+    const {folder,filter,options} = this;
+    const terms = this.query.split(/\s+/).filter(Boolean);
+    const searching = terms.length > 0;
+    const files = folderNotes(folder,options.recursive);
+    const entries = [];
+    this.title.setText(folder.isRoot() ? this.app.vault.getName() : folder.name);
+    this.title.title = folder.path;
+    this.panel.dataset.view = options.view;
+    this.chips.empty();
+    if (filter !== "all") button(this.chips,FILTERS[filter] + " ×",() => {
+      this.filter = "all";
+      this.hideMenu();
+      this.schedule(true);
+    },{cls:"sj-b-chip"});
+    for (const file of files) {
+      const pinned = this.pins.has(file.path);
+      if (filter === "pinned" && !pinned) continue;
+      const meta = this.app.metadataCache.getFileCache(file);
+      const tags = meta ? getAllTags(meta) || [] : [];
+      if ((filter === "tagged" && !tags.length) || (filter === "untagged" && tags.length)) continue;
+      entries.push({file,pinned,tags});
+    }
+    entries.sort((a,b) => compareNotes(a,b,options.sort));
+    if (searching) this.count.setText("正在搜索 " + entries.length + " 篇笔记…");
+    const matches = [];
+    let failures = 0;
+    const needsText = searching || options.view === "cards";
+    const scan = searching ? entries : entries.slice(0,this.limit);
+    if (needsText) {
+      for (let offset=0; offset<scan.length; offset+=8) {
+        const rows = scan.slice(offset,offset+8);
+        const contents = await Promise.all(rows.map(row => this.read(row.file)));
+        if (revision !== this.revision) return;
+        rows.forEach((row,index) => {
+          const data = contents[index];
+          if (data.failed) failures++;
+          if (searching) {
+            const key = [row.file.basename,...row.tags].join(" ").toLocaleLowerCase();
+            if (!terms.every(term => key.includes(term) || data.raw.includes(term))) return;
+          }
+          if (options.view === "cards" && (!searching || matches.length < this.limit)) {
+            row.preview = searching ? matchSummary(data.summary,terms) : data.summary.slice(0,260);
+          }
+          if (searching) matches.push(row);
+        });
+      }
+    }
+    const results = searching ? matches : entries;
+    const filtered = searching || filter !== "all";
+    const scope = options.recursive ? "含子文件夹" : "仅当前文件夹";
+    const count = filtered ? results.length + " / " + files.length : files.length;
+    this.count.setText(scope + " · " + count + " 篇笔记" + (failures ? " · " + failures + " 篇读取失败" : ""));
+    this.renderRows(results,filtered);
+    this.busy = false;
+    const first = this.list.querySelector(".sj-b-open");
+    if (this.afterSearch === "Enter") first?.click();
+    if (this.afterSearch === "ArrowDown") first?.focus();
+    this.afterSearch = null;
+  }
+
+  async openNote(file,newTab = false) {
+    checkNote(this.app,file);
+    this.hideMenu();
+    const {workspace} = this.app;
+    const current = workspace.getMostRecentLeaf(workspace.rootSplit);
+    const systemTab = current && [CHECKIN_REPORT,HISTORY_VIEW].includes(current.view.getViewType());
+    const leaf = current && !systemTab && !current.getViewState().pinned && !newTab ? current : workspace.getLeaf("tab");
+    await leaf.openFile(file,{active:true});
+    this.highlightFile(workspace.getActiveFile(),false);
+  }
+
+  togglePin(file) {
+    checkNote(this.app,file);
+    if (this.pins.has(file.path)) this.pins.delete(file.path);
+    else this.pins.add(file.path);
+    this.persist();
+    this.schedule();
+  }
+
+  toggleSelection(file) {
+    checkNote(this.app,file);
+    if (this.selected.has(file)) this.selected.delete(file);
+    else this.selected.add(file);
+    this.syncSelection();
+  }
+
+  clearSelection() {
+    if (!this.selected.size) return;
+    this.selected.clear();
+    this.syncSelection();
+  }
+
+  syncSelection() {
+    // Never include a hidden result in a bulk operation.
+    for (const file of this.selected) {
+      if (!this.cards.has(file.path) || this.app.vault.getAbstractFileByPath(file.path) !== file) this.selected.delete(file);
+    }
+    const paths = new Set([...this.selected].map(file => file.path));
+    this.selectionBar.hidden = !paths.size;
+    this.selectionCount.setText("已选 " + paths.size + " 篇");
+    this.list.classList.toggle("sj-b-selecting",paths.size > 0);
+    for (const [path,row] of this.cards) {
+      row.classList.toggle("sj-b-picked",paths.has(path));
+      const open = row.querySelector(".sj-b-open");
+      if (paths.size) open.setAttr("aria-pressed",String(paths.has(path)));
+      else open.removeAttribute("aria-pressed");
+    }
+  }
+
+  async runBatch(targets,verb,action) {
+    if (this.operating) throw Error("请等待上一次文件操作完成");
+    this.operating = true;
+    let done = 0;
+    try {
+      for (const target of targets) {
+        checkNote(this.app,target.file,target.path);
+        await action(target);
+        this.selected.delete(target.file);
+        done++;
+      }
+      this.clearSelection();
+      new Notice("已将 " + done + " 篇笔记" + verb,2200);
+    } catch (err) {
+      throw Error("已完成 " + done + " / " + targets.length + "，操作中止。" + (err.message || err));
+    } finally {
+      this.operating = false;
+      if (this.folder) this.syncSelection();
+      this.schedule();
+    }
+  }
+
+  async moveNotes(files,folder) {
+    const {vault,fileManager} = this.app;
+    const targets = files.filter(file => file.parent !== folder).map(file => ({
+      file, path:file.path, next:notePath(folder,file.name)
+    }));
+    if (!targets.length) return;
+    const names = new Set();
+    for (const {file,path,next} of targets) {
+      checkNote(this.app,file,path);
+      const key = next.toLocaleLowerCase();
+      if (names.has(key)) throw Error("所选笔记中有同名文件，请先重命名：" + file.name);
+      names.add(key);
+      await ensureAvailable(vault,next);
+    }
+    await this.runBatch(targets,"移到「" + (folder.isRoot() ? "根目录" : folder.path) + "」",async ({file,next}) => {
+      if (folder !== vault.getRoot() && vault.getAbstractFileByPath(folder.path) !== folder ||
+          notePath(folder,file.name) !== next) throw Error("目标文件夹已更改，请重新选择");
+      await fileManager.renameFile(file,next);
+    });
+  }
+
+  async copyNote(file,destination = file.parent) {
+    const {vault} = this.app;
+    const path = file.path;
+    const same = file.parent === destination;
+    let number = same ? 1 : 0;
+    let next;
+    do {
+      const suffix = number ? " - 副本" + (number > 1 ? " " + number : "") : "";
+      next = notePath(destination,file.basename + suffix + "." + file.extension);
+      number++;
+    } while (vault.getAbstractFileByPath(next) || await vault.adapter.exists(next));
+    checkNote(this.app,file,path);
+    const copy = await vault.copy(file,next);
+    new Notice("已创建 " + copy.path,2300);
+    if (same && this.folder && !this.collapsed) await this.openNote(copy);
+  }
+
+  showFileMenu(file,row,more,event) {
+    this.hideMenu();
+    this.actionsMenu?.hide();
+    const menu = new Menu();
+    this.actionsMenu = menu;
+    row.addClass("sj-b-menu-open");
+    more.setAttr("aria-expanded","true");
+    menu.onHide(() => {
+      row.removeClass("sj-b-menu-open");
+      more.setAttr("aria-expanded","false");
+      if (this.actionsMenu === menu) this.actionsMenu = null;
+    });
+    const action = (label,icon,fn,danger = false) => menu.addItem(item => {
+      item.setTitle(label).setIcon(icon).setWarning(danger).onClick(async () => {
+        try {
+          checkNote(this.app,file);
+          await fn();
+        } catch (err) { report(err); }
+      });
+    });
+    const copyText = async (text,label) => {
+      await window.navigator.clipboard.writeText(text);
+      new Notice("已复制" + label,1500);
+    };
+    action("打开笔记","file-text",() => this.openNote(file));
+    action("在新标签页打开","square-arrow-out-up-right",() => this.openNote(file,true));
+    action("选择笔记","square-check",() => this.toggleSelection(file));
+    action(this.pins.has(file.path) ? "取消置顶" : "置顶笔记","star",() => this.togglePin(file));
+    menu.addSeparator();
+    action("重命名…","pencil",() => new RenameNote(this.app,file).open());
+    action("移动到文件夹…","folder-input",() => new MoveNotes(this,[file]).open());
+    action("创建副本","copy-plus",() => this.copyNote(file));
+    const templates = this.app.vault.getAbstractFileByPath("模板");
+    if (templates instanceof TFolder && file.parent !== templates) {
+      action("另存为模板","layout-template",() => this.copyNote(file,templates));
+    }
+    menu.addSeparator();
+    action("复制笔记链接","link",() => copyText(this.app.fileManager.generateMarkdownLink(
+      file,this.app.workspace.getActiveFile()?.path || ""),"笔记链接"));
+    action("复制文件路径","folder-tree",() => copyText(file.path,"库内路径"));
+    action("复制 Markdown","copy",async () => copyText(await this.app.vault.cachedRead(file),"Markdown"));
+    this.app.workspace.trigger("file-menu",menu,file,"roadmap-folder-list",this.app.workspace.getMostRecentLeaf(this.app.workspace.rootSplit));
+    menu.addSeparator();
+    action("删除笔记…","trash-2",() => new TrashNotes(this,[file]).open(),true);
+    if (event) menu.showAtMouseEvent(event);
+    else {
+      const rect = more.getBoundingClientRect();
+      menu.showAtPosition({x:rect.left,y:rect.bottom,width:rect.width});
+    }
+  }
+
+  renderRows(results,filtered) {
+    const top = this.list.scrollTop;
+    const focused = this.list.ownerDocument.activeElement?.closest?.(".sj-b-row");
+    const focusedPath = focused?.dataset.path;
+    const focusedButton = focused?.querySelector("button:focus")?.classList;
+    const focusClass = ["sj-b-pin","sj-b-file-more","sj-b-trash"].find(cls => focusedButton?.contains(cls)) || "sj-b-open";
+    this.cards.clear();
+    this.list.empty();
+    if (!results.length) {
+      const empty = this.list.createDiv({cls:"sj-b-empty"});
+      setIcon(empty.createSpan(),filtered ? "search-x" : "folder-open");
+      empty.createDiv({text:filtered ? "没有匹配的笔记" : "这个文件夹里还没有笔记"});
+      if (filtered) button(empty,"清除搜索和筛选",() => {
+        this.clearFilters();
+        this.schedule(true);
+        this.search.focus();
+      },{cls:"sj-b-reset"});
+    }
+    const now = moment();
+    this.lastDay = now.format(dayFormat);
+    for (const row of results.slice(0,this.limit)) this.renderRow(row,now);
+    if (results.length > this.limit) {
+      button(this.list,"再显示 " + Math.min(PAGE_SIZE,results.length-this.limit) + " 篇",() => {
+        this.limit += PAGE_SIZE;
+        this.schedule();
+      },{cls:"sj-b-load"});
+    }
+    this.list.scrollTop = top;
+    const active = this.app.workspace.getActiveFile();
+    this.highlightFile(active,false);
+    if (this.selected.size) this.syncSelection();
+    if (focusedPath) this.cards.get(focusedPath)?.querySelector("." + focusClass)?.focus({preventScroll:true});
+  }
+
+  renderRow({file,tags,pinned,preview},now) {
+    const row = this.list.createDiv({cls:"sj-b-row",attr:{role:"listitem","data-path":file.path}});
+    this.cards.set(file.path,row);
+    const open = row.createEl("button",{cls:"sj-b-open",attr:{type:"button",title:file.path,"aria-label":file.basename}});
+    open.createSpan({cls:"sj-b-name",text:file.basename});
+    if (this.options.view === "cards") {
+      open.createSpan({cls:"sj-b-preview",text:preview || "空笔记"});
+    }
+    const details = open.createSpan({cls:"sj-b-meta"});
+    const created = ["created","first"].includes(this.options.sort);
+    const time = created ? file.stat.ctime : file.stat.mtime;
+    details.createEl("time",{text:listedDate(time,now),attr:{title:(created ? "创建于 " : "更新于 ") + moment(time).format("YYYY-MM-DD HH:mm")}});
+    if (file.parent !== this.folder) details.createSpan({cls:"sj-b-location",text:file.parent?.name || ""});
+    if (tags.length) details.createSpan({cls:"sj-b-tags",text:tags.join("  ")});
+    open.onclick = e => {
+      if (this.selected.size) {
+        try { this.toggleSelection(file); } catch (err) { report(err); }
+      } else this.openNote(file,e.ctrlKey || e.metaKey).catch(report);
+    };
+    const star = button(row,pinned ? "取消置顶" : "置顶笔记",() => this.togglePin(file),
+      {cls:"sj-b-icon sj-b-pin",icon:"star",iconOnly:true});
+    star.setAttr("aria-pressed",String(pinned));
+    const more = button(row,"更多操作",() => this.showFileMenu(file,row,more),
+      {cls:"sj-b-icon sj-b-file-more",icon:"ellipsis",iconOnly:true});
+    more.setAttr("aria-haspopup","menu");
+    more.setAttr("aria-expanded","false");
+    button(row,"删除笔记",() => new TrashNotes(this,[file]).open(),
+      {cls:"sj-b-icon sj-b-trash sj-b-warning",icon:"trash-2",iconOnly:true});
+    row.oncontextmenu = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!this.selected.size) this.showFileMenu(file,row,more,e);
+    };
+  }
+
+  highlightFile(file,scroll) {
+    if (!this.folder || this.collapsed) return;
+    const current = this.cards.get(file?.path);
+    for (const row of this.cards.values()) {
+      row.classList.toggle("is-current",row === current);
+      row.querySelector(".sj-b-open").setAttr("aria-current",String(row === current));
+    }
+    if (scroll) current?.scrollIntoView({block:"nearest"});
+  }
+}
+
+// Formatting operates on the CodeMirror instance that owns the panel, even in a split window.
+const TOOLBAR_KEY = "roadmap-journal:format-toolbar";
+const FORMAT_GROUPS = [
+  [["undo","撤销","undo-2"],["redo","重做","redo-2"]],
+  [["heading","标题与正文","heading"],["bold","加粗","bold"],["italic","斜体","italic"],
+   ["strike","删除线","strikethrough"],["highlight","高亮","highlighter"],["code","行内代码","code"]],
+  [["link","插入网页链接","link"],["wiki","链接到笔记","link-2"],["attach","嵌入库内附件","paperclip"],
+   ["embed","嵌入笔记","file-input"],["sectionLink","链接到标题或段落","link-2"],["imageSize","调整图片尺寸","scaling"]],
+  [["bullet","无序列表","list"],["task","任务列表","list-checks"],["number","有序列表","list-ordered"],
+   ["quote","引用","quote"],["callout","提示框与折叠提示框","message-square-text"],
+   ["comment","注释","message-square-dashed"],["footnote","脚注","footprints"]],
+  [["table","插入表格","table"],["align","表格列对齐","align-center"],
+   ["divider","分隔线","minus"],["fence","代码块","square-code"],["math","行内公式","sigma"],
+   ["mathBlock","公式块","square-function"],["mermaid","Mermaid 流程图","workflow"]],
+  [["indentMore","增加缩进","indent-increase"],["indentLess","减少缩进","indent-decrease"],
+   ["swapLineUp","向上移动行","arrow-up-from-line"],["swapLineDown","向下移动行","arrow-down-from-line"],
+   ["toggleFold","折叠或展开当前段落","fold-vertical"],["foldAll","全部折叠","chevrons-down-up"],
+   ["unfoldAll","全部展开","chevrons-up-down"],["clearFormat","清除格式","remove-formatting"]],
+  [["textStyle","文字样式（HTML）","palette"],["brush","格式刷","paintbrush"]]
+];
+const TOOLS = new Map(FORMAT_GROUPS.flatMap((items,group) =>
+  items.map(([key,label,icon]) => [key,{key,label,icon,group}])));
+const BASIC_TOOLS = ["undo","redo","heading","bold","italic","strike","highlight","code",
+  "link","wiki","bullet","task","number","quote","table"];
+const EDITOR_ACTIONS = new Set(["indentMore","indentLess","swapLineUp","swapLineDown","toggleFold","foldAll","unfoldAll"]);
+const NATIVE_ACTIONS = {
+  bold:"toggle-bold",italic:"toggle-italics",strike:"toggle-strikethrough",highlight:"toggle-highlight",
+  code:"toggle-code",bullet:"toggle-bullet-list",number:"toggle-numbered-list",quote:"toggle-blockquote",
+  math:"toggle-inline-math",clearFormat:"clear-formatting"
+};
+const COMMAND_PREFIX = "cmd:";
+const TOOL_POPUPS = new Set(["heading","callout","align","brush","more"]);
+
+function toolLayout(saved) {
+  // Omitted tools introduced by an update are discoverable without changing a saved toolbar.
+  const seen = new Set();
+  const clean = ids => (Array.isArray(ids) ? ids : []).filter(key => {
+    if (typeof key !== "string" || seen.has(key) ||
+        !(TOOLS.has(key) || (key.startsWith(COMMAND_PREFIX) && key.length > COMMAND_PREFIX.length))) return false;
+    seen.add(key);
+    return true;
+  });
+  const bar = clean(Array.isArray(saved?.bar) ? saved.bar : BASIC_TOOLS);
+  const menu = clean(saved?.menu);
+  const hidden = clean(saved?.hidden).filter(key => TOOLS.has(key));
+  menu.push(...clean([...TOOLS.keys()]));
+  return {bar,menu,hidden};
+}
+
+function moveTool(layout,key,zone,index) {
+  for (const id of ["bar","menu","hidden"]) {
+    const at = layout[id].indexOf(key);
+    if (at !== -1) layout[id].splice(at,1);
+  }
+  // Removed external commands can always be added again from the command picker.
+  if (zone === "hidden" && !TOOLS.has(key)) return;
+  const list = layout[zone];
+  list.splice(index === undefined ? list.length : Math.max(0,index),0,key);
+}
+
+// The optional command registry is internal to Obsidian. Store IDs, never callbacks.
+function lookupCommand(app,id) {
+  const registry = app.commands;
+  if (!registry) return null;
+  const command = registry.findCommand?.(id) || registry.commands?.[id] ||
+    (!registry.commands && !registry.findCommand && registry.listCommands?.().find(c => c.id === id));
+  return command?.id === id ? command : null;
+}
+
+function describeTool(app,key) {
+  if (TOOLS.has(key)) return TOOLS.get(key);
+  const id = key.slice(COMMAND_PREFIX.length);
+  const command = lookupCommand(app,id);
+  return {key,label:command?.name || "未启用 · " + id,
+    icon:command?.icon || "command",group:-1,unavailable:!command,needsLabel:command && !command.icon};
+}
+
+function toolIcon(el,icon) {
+  setIcon(el,icon);
+  if (!el.querySelector("svg")) setIcon(el,"command");
+}
+const INLINE = {bold:"**", italic:"*", strike:"~~", highlight:"==", code:"\x60", math:"$"};
+const LIST_MARK = /^((?:[-+*]|\d+[.)])\s+)(\[[ xX]\]\s+)?/;
+const HEADING_MARK = /^(#{1,6})(?:[ \t]+|$)/;
+
+function lineParts(text) {
+  const indent = text.match(/^[ \t]*/)[0];
+  const rest = text.slice(indent.length);
+  const quotes = rest.match(/^(?:>[ \t]*)*/)[0];
+  const body = rest.slice(quotes.length);
+  const heading = body.match(HEADING_MARK);
+  const list = body.match(LIST_MARK);
+  const type = list ? (list[2] ? "task" : /^\d/.test(list[1]) ? "number" : "bullet") : "";
+  return {indent,quotes,heading,list,type};
+}
+
+function linePlan(doc,range,kind) {
+  const {from,to} = range;
+  const first = doc.lineAt(from);
+  const last = doc.lineAt(to > from ? to-1 : to);
+  const lines = [];
+  for (let n=first.number; n<=last.number; n++) {
+    const line = doc.line(n);
+    if (line.text.trim() || first.number === last.number) {
+      lines.push({line,...lineParts(line.text)});
+    }
+  }
+  const remove = lines.every(part => kind === "quote" ? part.quotes : part.type === kind);
+  const changes = [];
+  let index = 0;
+  for (const {line,indent,quotes,heading,list,type} of lines) {
+    let start = line.from + indent.length;
+    let before = "", insert = "";
+    if (kind === "quote") {
+      if (remove) before = quotes.match(/^> ?/)[0];
+      else insert = "> ";
+    } else {
+      start += quotes.length;
+      before = heading?.[0] || list?.[0] || "";
+      if (/^h[0-6]$/.test(kind)) {
+        if (kind === "h0") before = heading?.[0] || "";
+        else insert = "#".repeat(Number(kind[1])) + " ";
+      } else if (!remove) {
+        if (kind === "task") insert = type === "task" ? list[0] : "- [ ] ";
+        if (kind === "bullet") insert = "- ";
+        if (kind === "number") insert = (++index) + ". ";
+      }
+    }
+    if (before !== insert) changes.push({from:start,to:start+before.length,insert});
+  }
+  // Map each end past any line prefix, preserving partial and backwards selections.
+  const map = pos => {
+    let delta = 0;
+    for (const edit of changes) {
+      if (edit.from > pos) break;
+      if (pos <= edit.to) return edit.from + delta + edit.insert.length;
+      delta += edit.insert.length - (edit.to-edit.from);
+    }
+    return pos + delta;
+  };
+  return {changes,selection:{anchor:map(range.anchor),head:map(range.head)}};
+}
+
+// Match either the selected delimiters or their contents. A double asterisk
+// alone must not be mistaken for italic formatting.
+function inlineSpan(doc,range,kind) {
+  const {from,to} = range;
+  const mark = INLINE[kind], len = mark.length;
+  const same = (start,end) => {
+    if (start < 0 || end > doc.length || end-start < len*2 ||
+        doc.sliceString(start,start+len) !== mark || doc.sliceString(end-len,end) !== mark) return false;
+    if (kind !== "italic") return true;
+    const left = doc.sliceString(Math.max(0,start-2),start);
+    const right = doc.sliceString(end,end+2);
+    return !((left.endsWith("*") && left !== "**") || (right.startsWith("*") && right !== "**") ||
+      (end-start >= 4 && doc.sliceString(start,start+2) === "**" && doc.sliceString(end-2,end) === "**" &&
+       doc.sliceString(start,start+3) !== "***"));
+  };
+  if (same(from-len,to+len)) return {start:from-len,end:to+len};
+  if (same(from,to)) return {start:from,end:to};
+  const line = doc.lineAt(from);
+  if (to > line.to || line.length > 12000) return null;
+  const chars = {bold:/\*{2,3}/g,italic:/\*{1,3}/g,code:/\x60+/g,strike:/~~/g,highlight:/==/g,math:/\$+/g};
+  let opening;
+  for (const token of line.text.matchAll(chars[kind])) {
+    if (line.text[token.index-1] === "\\" || (kind === "italic" && token[0].length === 2) ||
+        (kind === "math" && token[0].length > 1) || (kind === "code" && token[0].length > 1)) continue;
+    const at = line.from + token.index;
+    if (opening === undefined) {
+      if (/\S/.test(line.text[token.index+token[0].length] || "")) {
+        opening = {at,after:at + token[0].length};
+      }
+    } else {
+      if (from >= opening.after && to <= at) {
+        // A single opening star may pair with the outer star of a triple.
+        // Compute both boundaries from their own tokens and verify before editing.
+        const start = kind === "italic" ? opening.at : opening.after-len;
+        const end = at + (kind === "italic" ? token[0].length : len);
+        return same(start,end) ? {start,end} : null;
+      }
+      opening = undefined;
+    }
+  }
+  return null;
+}
+
+function editPlan(from,to,insert,a,b = a) {
+  return {changes:{from,to,insert},selection:{anchor:from+a,head:from+b}};
+}
+
+function inlinePlan(doc,range,kind) {
+  let {from,to} = range;
+  const mark = INLINE[kind], len = mark.length;
+  const text = doc.sliceString(from,to);
+  if (text.trim()) {
+    from += text.length - text.trimStart().length;
+    to -= text.length - text.trimEnd().length;
+  }
+  const span = inlineSpan(doc,{from,to},kind);
+  if (span) {
+    const {start,end} = span;
+    const pos = n => Math.max(start,Math.min(n-len,end-2*len));
+    return {
+      changes:[{from:start,to:start+len,insert:""},{from:end-len,to:end,insert:""}],
+      selection:{anchor:pos(range.anchor),head:pos(range.head)}
+    };
+  }
+  const selected = doc.sliceString(from,to);
+  const backwards = range.anchor > range.head;
+  const tail = len + selected.length;
+  return editPlan(from,to,mark + selected + mark,backwards ? tail : len,backwards ? len : tail);
+}
+
+function insertBlock(doc,range,kind) {
+  const {from,to} = range;
+  const end = doc.lineAt(to);
+  if (kind === "fence") {
+    const text = doc.sliceString(from,to);
+    const longest = (text.match(/\x60{3,}/g) || []).reduce((n,s) => Math.max(n,s.length),2);
+    const fence = "\x60".repeat(longest+1);
+    const prefix = (from > doc.lineAt(from).from ? "\n" : "") + fence + "\n";
+    const suffix = (text && text.endsWith("\n") ? "" : "\n") + fence + "\n";
+    return editPlan(from,to,prefix + text + suffix,prefix.length,prefix.length+text.length);
+  }
+  // Insert below a nonempty line. Never replace the user's selection with a template.
+  const at = end.to;
+  const prefix = end.text ? "\n\n" : at && doc.line(end.number-1).text ? "\n" : "";
+  if (kind === "divider") {
+    const rule = prefix + (at ? "---\n\n" : "***\n\n");
+    return editPlan(at,at,rule,rule.length);
+  }
+  const table = "| 列 1 | 列 2 |\n| --- | --- |\n|     |     |\n|     |     |\n\n";
+  return editPlan(at,at,prefix + table,prefix.length+2,prefix.length+5);
+}
+
+class WebLinkDialog extends Modal {
+  constructor(app,selection,insert) {
+    super(app);
+    this.selection = selection;
+    this.insert = insert;
+  }
+  onOpen() {
+    this.setTitle("插入网页链接");
+    const form = this.contentEl.createEl("form",{cls:"sj-format-link"});
+    const urlSelected = /^(?:https?:\/\/|mailto:)\S+$/i.test(this.selection);
+    const field = (label,value,placeholder) => {
+      const box = form.createEl("label",{text:label});
+      const input = box.createEl("input",{type:"text",attr:{placeholder}});
+      input.value = value;
+      return input;
+    };
+    const name = field("显示文字",urlSelected ? "" : this.selection,"留空时显示网址");
+    const url = field("网址",urlSelected ? this.selection : "","https://");
+    url.required = true;
+    const foot = form.createDiv({cls:"modal-button-container"});
+    button(foot,"取消",() => this.close());
+    foot.createEl("button",{cls:"mod-cta",text:"插入链接",attr:{type:"submit"}});
+    form.onsubmit = e => {
+      e.preventDefault();
+      let href = url.value.trim();
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(href)) href = "https://" + href;
+      try {
+        if (!/^(https?:\/\/|mailto:)/i.test(href)) throw Error();
+        new URL(href);
+      } catch { new Notice("请填写有效的网址或邮件链接"); url.focus(); return; }
+      const label = (name.value.trim() || href).replace(/[[\]\\]/g,"\\$&");
+      const target = href.replace(/[\s()<>]/g,c => "%" + c.charCodeAt(0).toString(16));
+      this.close();
+      this.insert("[" + label + "](" + target + ")");
+    };
+    (urlSelected ? name : url).focus();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class SectionLinkPicker extends FuzzySuggestModal {
+  constructor(app,file,onSelect) {
+    super(app);
+    this.file = file;
+    this.onSelect = onSelect;
+    this.setPlaceholder("选择标题或已有段落 ID");
+  }
+  getItems() {
+    const cache = this.app.metadataCache.getFileCache(this.file);
+    const headings = (cache?.headings || []).map(h => ({label:"#".repeat(h.level) + " " + h.heading,sub:"#"+h.heading}));
+    const blocks = Object.keys(cache?.blocks || {}).map(id => ({label:"段落 · ^"+id,sub:"#^"+id}));
+    return headings.concat(blocks);
+  }
+  getItemText(item) { return item.label; }
+  onChooseItem(item) { this.onSelect(item.sub); }
+}
+
+class LinkFilePicker extends FuzzySuggestModal {
+  constructor(app,source,kind,selection,insert) {
+    super(app);
+    this.source = source;
+    this.kind = kind;
+    this.selection = selection;
+    this.insert = insert;
+    this.setPlaceholder(kind === "attach" ? "查找仓库内的图片、PDF 或其他附件" :
+      kind === "embed" ? "搜索要嵌入的笔记" : "搜索要链接的笔记");
+  }
+  getItems() {
+    const vault = this.app.vault;
+    if (this.kind === "attach") return vault.getFiles().filter(f => f.extension.toLowerCase() !== "md");
+    return vault.getMarkdownFiles().filter(f => this.kind !== "embed" || f.path !== this.source);
+  }
+  getItemText(file) { return file.path; }
+  onChooseItem(file) {
+    const insertLink = sub => {
+      const link = this.app.fileManager.generateMarkdownLink(file,this.source,sub,this.selection || undefined);
+      const embed = this.kind === "embed" || this.kind === "attach";
+      this.insert(embed && !link.startsWith("!") ? "!" + link : link);
+    };
+    if (this.kind !== "sectionLink") return insertLink("");
+    const picker = new SectionLinkPicker(this.app,file,insertLink);
+    if (picker.getItems().length) picker.open();
+    else new Notice("这篇笔记还没有标题或段落 ID。");
+  }
+}
+
+class AddToolPicker extends FuzzySuggestModal {
+  constructor(dialog,custom) {
+    super(dialog.app);
+    this.dialog = dialog;
+    this.custom = custom;
+    this.setPlaceholder(custom ? "搜索 Obsidian 或插件命令，选择后加入「更多」" : "搜索要恢复到「更多」的功能");
+  }
+  getItems() {
+    const {draft} = this.dialog;
+    if (!this.custom) return draft.hidden.map(id => describeTool(this.app,id));
+    const registry = this.app.commands;
+    const items = registry?.commands ? Object.values(registry.commands) : registry?.listCommands?.() || [];
+    const added = new Set([...draft.bar,...draft.menu]);
+    return items.filter(cmd => cmd?.id && cmd.name && !added.has(COMMAND_PREFIX + cmd.id))
+      .map(cmd => ({key:COMMAND_PREFIX + cmd.id,label:cmd.name,icon:cmd.icon || "command"}))
+      .sort((a,b) => fileCollator.compare(a.label,b.label));
+  }
+  getItemText(item) { return item.label; }
+  onChooseItem(item) { this.dialog.change(item.key,"menu",0); }
+}
+
+class ToolLayoutDialog extends Modal {
+  constructor(toolbar) {
+    super(toolbar.app);
+    this.toolbar = toolbar;
+    this.draft = toolLayout(toolbar.layout);
+  }
+  onOpen() {
+    this.setTitle("自定义格式工具栏");
+    this.modalEl.addClass("sj-tools-modal");
+    const el = this.contentEl;
+    el.createDiv({cls:"sj-tools-desc",text:"拖动或用箭头调整位置。工具栏前面的按钮优先显示，新加的命令会出现在「更多」顶部。"});
+    const actions = el.createDiv({cls:"sj-tools-actions"});
+    button(actions,"添加命令",() => {
+      if (!this.app.commands?.commands && !this.app.commands?.listCommands) {
+        new Notice("当前版本无法列出命令，仍可编辑内置按钮。");
+        return;
+      }
+      new AddToolPicker(this,true).open();
+    },{cls:"sj-tools-text",icon:"plus"});
+    this.restore = button(actions,"已隐藏",() => new AddToolPicker(this,false).open(),
+      {cls:"sj-tools-text",icon:"eye-off"});
+    button(actions,"恢复默认",() => {
+      this.draft = toolLayout();
+      this.draw();
+    },{cls:"sj-tools-text sj-tools-reset",icon:"rotate-ccw"});
+    const grid = el.createDiv({cls:"sj-tools-grid"});
+    this.zones = {};
+    for (const [zone,name] of [["bar","工具栏"],["menu","更多菜单"]]) {
+      const col = grid.createDiv({cls:"sj-tools-col"});
+      const header = col.createDiv({cls:"sj-tools-heading",text:name});
+      const count = header.createSpan();
+      const list = col.createDiv({cls:"sj-tools-list",attr:{"aria-label":name,role:"list"}});
+      this.zones[zone] = {count,list};
+      list.ondragover = event => {
+        if (!this.dragging) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        this.markDrop(list,event.clientY);
+      };
+      list.ondrop = event => {
+        if (!this.dragging) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const key = this.dragging;
+        const index = this.markDrop(list,event.clientY);
+        this.endDrag();
+        this.change(key,zone,index);
+      };
+    }
+    const foot = el.createDiv({cls:"modal-button-container"});
+    button(foot,"取消",() => this.close());
+    button(foot,"保存布局",() => {
+      this.toolbar.saveLayout(this.draft);
+      this.close();
+    },{cls:"mod-cta"});
+    this.draw();
+  }
+
+  markDrop(list,y) {
+    this.indicator?.classList.remove("sj-drop-before","sj-drop-end");
+    const rows = [...list.children].filter(el => el.dataset.tool && el.dataset.tool !== this.dragging);
+    const before = rows.find(row => {
+      const rect = row.getBoundingClientRect();
+      return y < rect.top + rect.height/2;
+    });
+    this.indicator = before || list;
+    this.indicator.addClass(before ? "sj-drop-before" : "sj-drop-end");
+    return before ? rows.indexOf(before) : rows.length;
+  }
+
+  endDrag() {
+    this.dragging = null;
+    this.indicator?.classList.remove("sj-drop-before","sj-drop-end");
+    this.indicator = null;
+    this.contentEl.querySelector(".sj-tool-dragging")?.removeClass("sj-tool-dragging");
+  }
+
+  change(key,zone,index) {
+    moveTool(this.draft,key,zone,index);
+    this.draw();
+    const list = this.zones[zone]?.list;
+    if (list) {
+      const row = list.children[this.draft[zone].indexOf(key)];
+      row?.scrollIntoView({block:"nearest"});
+      row?.focus({preventScroll:true});
+    }
+  }
+
+  draw() {
+    const count = this.draft.hidden.length;
+    this.restore.lastElementChild.setText("已隐藏 " + count);
+    this.restore.disabled = !count;
+    for (const zone of ["bar","menu"]) {
+      const {list,count} = this.zones[zone];
+      const keys = this.draft[zone];
+      count.setText(String(keys.length));
+      const top = list.scrollTop;
+      list.empty();
+      const bar = zone === "bar";
+      if (!keys.length) list.createDiv({cls:"sj-tools-empty",text:bar ? "拖到这里常驻显示" : "拖到这里放入更多菜单"});
+      keys.forEach((key,index) => {
+        const tool = describeTool(this.app,key);
+        const row = list.createDiv({cls:"sj-tool-row",attr:{tabindex:"0",role:"listitem",title:tool.label}});
+        row.dataset.tool = key;
+        const grip = row.createSpan({cls:"sj-tools-grip"});
+        setIcon(grip,"grip-vertical");
+        toolIcon(row.createSpan({cls:"sj-tool-icon"}),tool.icon);
+        row.createSpan({cls:"sj-tool-name",text:tool.label});
+        if (tool.unavailable) row.addClass("sj-tool-offline");
+        row.draggable = true;
+        row.ondragstart = e => {
+          this.dragging = key;
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("application/x-sj-tool",key);
+          row.addClass("sj-tool-dragging");
+        };
+        row.ondragend = () => this.endDrag();
+        const action = (label,icon,fn) => button(row,label,fn,{cls:"sj-tool-btn",icon,iconOnly:true});
+        const up = () => this.change(key,zone,Math.max(0,index-1));
+        const down = () => this.change(key,zone,index+1);
+        const other = () => this.change(key,bar ? "menu" : "bar");
+        action("上移","chevron-up",up).disabled = !index;
+        action("下移","chevron-down",down).disabled = index === keys.length-1;
+        action(bar ? "移到更多菜单" : "移到工具栏",bar ? "arrow-right" : "arrow-left",other);
+        action(TOOLS.has(key) ? "隐藏" : "移除命令","x",() => this.change(key,"hidden"));
+        row.onkeydown = e => {
+          if (!e.altKey || !e.key.startsWith("Arrow")) return;
+          e.preventDefault();
+          if (e.key === "ArrowUp") up();
+          else if (e.key === "ArrowDown") down();
+          else if ((e.key === "ArrowRight") === bar) other();
+        };
+      });
+      list.scrollTop = top;
+    }
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class FormatSettings extends PluginSettingTab {
+  constructor(toolbar) {
+    super(toolbar.app,toolbar.plugin);
+    this.toolbar = toolbar;
+  }
+  display() {
+    this.containerEl.empty();
+    new Setting(this.containerEl).setName("显示 Markdown 格式工具栏")
+      .setDesc("在桌面版笔记正文上方显示排版按钮。阅读视图自动隐藏，也可右键单击正文切换。")
+      .addToggle(toggle => toggle.setValue(this.toolbar.enabled).onChange(value => this.toolbar.setEnabled(value)));
+    new Setting(this.containerEl).setName("工具栏与更多菜单")
+      .setDesc("增减按钮、调整顺序或添加 Obsidian 命令。布局保存在本机的当前仓库。")
+      .addButton(btn => btn.setButtonText("自定义…").onClick(() => this.toolbar.customize()));
+  }
+}
+
+class FormatToolbar extends Component {
+  constructor(plugin) {
+    super();
+    this.plugin = plugin;
+    this.app = plugin.app;
+    const saved = this.app.loadLocalStorage(TOOLBAR_KEY);
+    this.enabled = saved?.enabled !== false;
+    this.layout = toolLayout(saved?.layout);
+    this.panels = new Set();
+  }
+  onload() {
+    try {
+      const {showPanel} = require("@codemirror/view");
+      this.extension = showPanel.of(view => new FormatPanel(this,view));
+      this.extensions = this.enabled ? [this.extension] : [];
+      this.plugin.registerEditorExtension(this.extensions);
+    } catch (err) {
+      console.error(this.plugin.manifest.name+" · 格式工具栏",err);
+      new Notice("无法加载格式工具栏，"+this.plugin.manifest.name+"的其他功能仍可使用");
+      return;
+    }
+    this.plugin.addSettingTab(new FormatSettings(this));
+    this.plugin.addCommand({id:"toggle-format-toolbar",name:"显示或隐藏 Markdown 格式工具栏",
+      callback:() => this.setEnabled(!this.enabled)});
+    this.plugin.addCommand({id:"customize-format-toolbar",name:"自定义格式工具栏与更多菜单",
+      callback:() => this.customize()});
+    this.app.workspace.onLayoutReady?.(() => {
+      if (this.plugin.live && this.layout.bar.some(key => key.startsWith(COMMAND_PREFIX))) {
+        for (const panel of this.panels) panel.buildButtons();
+      }
+    });
+    this.registerEvent(this.app.workspace.on("editor-menu",(menu,editor,info) => {
+      if (!info?.file || info.file.extension !== "md") return;
+      menu.addItem(item => item.setTitle(this.enabled ? "隐藏格式工具栏" : "显示格式工具栏")
+        .setIcon("panel-top").onClick(() => this.setEnabled(!this.enabled)));
+    }));
+  }
+  customize() { new ToolLayoutDialog(this).open(); }
+  persist() {
+    this.app.saveLocalStorage(TOOLBAR_KEY,{enabled:this.enabled,layout:this.layout});
+  }
+  saveLayout(layout) {
+    this.layout = toolLayout(layout);
+    this.persist();
+    for (const panel of this.panels) panel.buildButtons();
+  }
+  move(key,zone,index) {
+    const next = toolLayout(this.layout);
+    moveTool(next,key,zone,index);
+    this.saveLayout(next);
+  }
+  setEnabled(enabled) {
+    if (this.enabled === enabled) return;
+    this.enabled = enabled;
+    this.extensions.length = 0;
+    if (enabled) this.extensions.push(this.extension);
+    this.app.workspace.updateOptions();
+    this.persist();
+  }
+}
+
+function advancedBlockPlan(doc,range,kind) {
+  const {from,to} = range;
+  const backwards = range.anchor > range.head;
+  const wrap = (start,end,left,body,right) => {
+    const a = left.length, b = a + body.length;
+    return editPlan(start,end,left + body + right,backwards ? b : a,backwards ? a : b);
+  };
+
+  if (kind === "footnote") {
+    // Keep the reference and its definition in one undoable transaction.
+    const source = doc.sliceString(0,doc.length);
+    const used = new Set();
+    for (const match of source.matchAll(/\[\^(\d+)\]/g)) used.add(match[1]);
+    let n = 1;
+    while (used.has(String(n))) n++;
+    const ref = "[^" + n + "]";
+    const at = from + source.slice(from,to).trimEnd().length;
+    const gap = at === doc.length ? "\n\n" : source.endsWith("\n\n") ? "" : source.endsWith("\n") ? "\n" : "\n\n";
+    const def = gap + ref + ": ";
+    if (at === doc.length) return editPlan(at,at,ref + def,ref.length + def.length);
+    const cursor = doc.length + ref.length + def.length;
+    return {changes:[{from:at,to:at,insert:ref},{from:doc.length,to:doc.length,insert:def}],
+      selection:{anchor:cursor,head:cursor}};
+  }
+
+  // A selection ending at column zero should leave the next line alone.
+  let start = from, end = to;
+  if (to > from && doc.lineAt(to).from === to) end--;
+  let text = doc.sliceString(start,end);
+  if (kind === "comment") {
+    if (text.length >= 4 && text.startsWith("%%") && text.endsWith("%%") && !text.slice(2,-2).includes("%%"))
+      return wrap(start,end,"",text.slice(2,-2),"");
+    if (text.includes("%%")) throw new Error("选区中已有 %%，请单独选择一段注释。");
+    if (start >= 2 && end+2 <= doc.length && doc.sliceString(start-2,start) === "%%" &&
+        doc.sliceString(end,end+2) === "%%") return wrap(start-2,end+2,"",text,"");
+    const newline = text.includes("\n") && start > doc.lineAt(start).from ? "\n" : "";
+    return wrap(start,end,newline + "%%",text,"%%");
+  }
+
+  // Insert templates below the last touched line. Blank lines isolate the
+  // new block so a callout cannot absorb the following paragraph.
+  if (kind === "mermaid" || from === to) {
+    start = end = doc.lineAt(end).to;
+    text = "";
+  }
+  const before = doc.sliceString(Math.max(0,start-2),start);
+  const after = doc.sliceString(end,Math.min(doc.length,end+2));
+  const left = !before || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const right = after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
+  if (kind === "mermaid") {
+    return wrap(start,end,left + "```mermaid\nflowchart TD\n    A[","开始","] --> B[结束]\n```" + right);
+  }
+  if (kind === "mathBlock") {
+    if (text.includes("$$")) throw new Error("请选择公式内容，不要包含 $$ 标记。");
+    return wrap(start,end,left + "$$\n",text,"\n$$" + right);
+  }
+  const callout = /^callout:(note|tip|warning|question|example|quote)(-?)$/.exec(kind);
+  if (callout) {
+    return wrap(start,end,left + "> [!" + callout[1] + "]" + callout[2] + "\n> ",text.replace(/\n/g,"\n> "),right);
+  }
+  throw new Error("不支持的格式操作。");
+}
+
+function tableAlignPlan(doc,range,align) {
+  const invalid = () => { throw Error("请在源码模式下把光标放入有表头和分隔行的表格单元格中。"); };
+  if (!["left","center","right","auto"].includes(align)) invalid();
+  const cells = text => {
+    if (/^(?:\t| {4}| {0,3}>)/.test(text)) return [];
+    // Consume backslash pairs first, so \| is text but \\| starts a new cell.
+    const cuts = [];
+    for (const m of text.matchAll(/\\.|[|]/g)) if (m[0] === "|") cuts.push(m.index);
+    if (!cuts.length) return [];
+    let from = 0;
+    const result = [...cuts,text.length].map(to => {
+      const cell = {from,to,value:text.slice(from,to).trim()};
+      from = to + 1;
+      return cell;
+    });
+    if (!result[0].value) result.shift();
+    if (!result.at(-1)?.value) result.pop();
+    return result;
+  };
+  const head = range.head ?? range.to;
+  const anchor = range.anchor ?? range.from;
+  const current = doc.lineAt(head);
+  const row = cells(current.text);
+  if (!row.length || anchor < current.from || anchor > current.to) invalid();
+  const index = Math.min(row.length-1,row.filter(c => current.from + c.to < Math.min(anchor,head)).length);
+  if (anchor !== head && Math.max(anchor,head) > current.from + row[index].to) invalid();
+
+  let top = current.number;
+  while (top > 1 && cells(doc.line(top-1).text).length) top--;
+  if (top >= doc.lines) invalid();
+  // A pipe table shown as an example inside a fence is literal text.
+  let fence = null;
+  for (let i=1; i<top; i++) {
+    const s = doc.line(i).text;
+    if (fence) {
+      if (fence.test(s)) fence = null;
+    } else if (i === 1 && /^\uFEFF?---\s*$/.test(s)) {
+      fence = /^(?:---|\.\.\.)\s*$/;
+    } else {
+      const mark = s.match(/^ {0,3}(\x60{3,}|~{3,})/);
+      if (mark) fence = new RegExp("^ {0,3}" + mark[1][0] + "{" + mark[1].length + ",}\\s*$");
+    }
+  }
+  if (fence) invalid();
+  for (let i=top; i<=Math.max(current.number,top+1); i++) {
+    const parts = cells(doc.line(i).text);
+    if (parts.length !== row.length || parts.every(c => /^:?-{2,}:?$/.test(c.value)) !== (i === top+1)) invalid();
+  }
+  const rule = doc.line(top+1);
+  const cell = cells(rule.text)[index];
+  const from = rule.from + rule.text.indexOf(cell.value,cell.from);
+  const to = from + cell.value.length;
+  const insert = (align === "left" || align === "center" ? ":" : "") +
+    cell.value.replace(/:/g,"") + (align === "right" || align === "center" ? ":" : "");
+  const map = pos => pos <= from ? pos : pos >= to ? pos + insert.length - cell.value.length : Math.min(pos,from+insert.length);
+  return {changes:{from,to,insert},selection:{anchor:map(anchor),head:map(head)}};
+}
+
+function imageSizeTarget(doc,range) {
+  const invalid = () => { throw Error("请将光标放在要调整的图片链接中，或单独一张图片所在的行。"); };
+  const anchor = range.anchor ?? range.from, head = range.head ?? range.to;
+  const line = doc.lineAt(Math.min(anchor,head));
+  if (Math.max(anchor,head) > line.to) invalid();
+  const text = line.text, hits = [];
+  const begins = /!\[\[([^[\]]+)\]\]|!\[((?:\\.|[^\\\[\]])*)\]\(/g;
+  for (const m of text.matchAll(begins)) {
+    if (text[m.index-1] === "\\" || (text.slice(0,m.index).match(/\x60+/g) || []).length % 2) continue;
+    const wiki = m[1] !== undefined, label = m[1] ?? m[2];
+    let end = m.index + m[0].length;
+    let url = label.split("|")[0].replace(/\\$/,"");
+    if (!wiki) {
+      // Keep the complete Markdown destination untouched, including balanced parentheses.
+      const start = end;
+      let depth = 1;
+      while (end < text.length && depth) {
+        const ch = text[end++];
+        if (ch === "\\") end++;
+        else if (ch === "(") depth++;
+        else if (ch === ")") depth--;
+      }
+      if (depth) invalid();
+      url = text.slice(start,end-1).trim().replace(/\s+(?:"[^"]*"|'[^']*')$/,"").replace(/^<(.+)>$/,"$1");
+    }
+    const path = url.split(/[?#]/)[0].trim();
+    const image = /\.(?:png|jpe?g|gif|bmp|webp|svg|avif|apng|ico)$/i.test(path);
+    const remote = !wiki && (/^data:image\//i.test(url) ||
+      (/^https?:\/\/\S+/i.test(url) && !/\.[a-z0-9]+$/i.test(path.replace(/^https?:\/\/[^/]+/i,""))));
+    const inside = Math.min(anchor,head) >= line.from+m.index && Math.max(anchor,head) <= line.from+end;
+    if (!image && !remote) {
+      if (inside) invalid();
+      continue;
+    }
+    hits.push({label,inside,to:line.from + m.index + (wiki ? 3 : 2) + label.length});
+  }
+  const matches = hits.filter(hit => hit.inside);
+  if (matches.length !== 1 && hits.length !== 1) invalid();
+  const {label,to} = matches[0] || hits[0];
+  const size = label.match(/(\\?\|)(\d+)(?:x(\d+))?$/i);
+  const from = to - (size?.[0].length || 0);
+  const pipe = size?.[1] || (/^\s*\|/.test(text) ? "\\|" : "|");
+  return {
+    width:size?.[2] || "", height:size?.[3] || "",
+    plan(width,height) {
+      width = String(width ?? "").trim();
+      height = String(height ?? "").trim();
+      if ((height && !width) || [width,height].some(n => n && !/^[1-9]\d*$/.test(n))) {
+        throw Error("请填写正整数宽度，留空高度可等比缩放。清空两项可恢复原尺寸。");
+      }
+      const insert = width ? pipe + width + (height ? "x" + height : "") : "";
+      const map = pos => pos < from ? pos : pos >= to ? pos + insert.length - (to-from) : from+insert.length;
+      return {changes:{from,to,insert},selection:{anchor:map(anchor),head:map(head)}};
+    }
+  };
+}
+
+// Optional HTML styling is limited to a single plain-text run. Only edit
+// an existing span when its styles match the exact format generated here.
+const STYLE_OPTIONS = {
+  "color":/^#[a-f0-9]{6}$/,
+  "background-color":/^#[a-f0-9]{6}55$/,
+  "font-size":/^(?:85|110|125|150|175|200)%$/,
+  "font-weight":/^bold$/,
+  "font-style":/^italic$/,
+  "text-decoration":/^underline$/,
+  "vertical-align":/^(?:super|sub)$/
+};
+function styleRules(style) {
+  return Object.entries(STYLE_OPTIONS).filter(([k,re]) => re.test(style[k] || ""))
+    .map(([k]) => k + ": " + style[k]).join("; ");
+}
+function styleTarget(doc,range) {
+  const line = doc.lineAt(range.from);
+  if (range.to > line.to) throw Error("请在同一行内选择文字。");
+  for (const m of line.text.matchAll(/<span style="([^"]+)">([^<]+)<\/span>/g)) {
+    const from = line.from + m.index, to = from + m[0].length;
+    const start = from + m[0].indexOf(">") + 1;
+    if ((range.from < start || range.to > start+m[2].length) && (range.from !== from || range.to !== to)) continue;
+    const style = Object.fromEntries(m[1].split("; ").map(s => s.split(": ")));
+    if (styleRules(style) !== m[1]) throw Error("这段文字已有其他 HTML 样式，请在源码中编辑。");
+    return {from,to,text:m[2],style};
+  }
+  const text = doc.sliceString(range.from,range.to);
+  return {from:range.from,to:range.to,text,style:null};
+}
+function ensurePlainText(target) {
+  if (!target.text.trim()) throw Error("请先选中一段文字。");
+  if (/[<>\x60]|\[\[|\]\(|\*\*|~~|==|%%/.test(target.text)) {
+    throw Error("请选择纯文字，不要包含链接、代码或已有的格式标记。");
+  }
+}
+function stylePlan(target,style) {
+  const rules = styleRules(style);
+  const prefix = rules ? '<span style="' + rules + '">' : "";
+  return editPlan(target.from,target.to,prefix+target.text+(rules ? "</span>" : ""),
+    prefix.length,prefix.length+target.text.length);
+}
+
+class TextStyleDialog extends Modal {
+  constructor(app,target,submit) {
+    super(app);
+    this.target = target;
+    this.style = {...target.style};
+    this.submit = submit;
+  }
+  onOpen() {
+    this.setTitle("文字样式");
+    const el = this.contentEl;
+    el.addClass("sj-style-dialog");
+    const preview = el.createDiv({cls:"sj-style-preview"}).createSpan({text:this.target.text});
+    const refresh = () => { preview.style.cssText = styleRules(this.style); };
+    const fields = el.createDiv();
+    const draw = () => {
+      fields.empty();
+      for (const [key,name] of [["color","文字颜色"],["background-color","高亮底色"]]) {
+        const group = fields.createDiv({cls:"sj-swatches"});
+        group.createSpan({text:name});
+        for (const [label,value] of [["默认",""],["灰","#828894"],["红","#e35454"],["橙","#e17d28"],
+            ["黄","#dca515"],["绿","#24976b"],["蓝","#4285dc"],["紫","#9761dc"]]) {
+          const val = value && key === "background-color" ? value + "55" : value;
+          const swatch = group.createEl("button",{attr:{type:"button","aria-label":name+" · "+label,
+            title:label,"aria-pressed":String((this.style[key] || "") === val)}});
+          if (value) swatch.style.setProperty("--sj-swatch",value);
+          else setIcon(swatch,"ban");
+          swatch.onclick = () => {
+            this.style[key] = val;
+            for (const b of group.querySelectorAll("button")) b.setAttr("aria-pressed",String(b === swatch));
+            refresh();
+          };
+        }
+      }
+      new Setting(fields).setName("字号").addDropdown(select => {
+        select.addOption("","跟随正文");
+        for (const pct of [85,110,125,150,175,200]) select.addOption(pct+"%",pct+"%");
+        select.setValue(this.style["font-size"] || "").onChange(v => { this.style["font-size"] = v; refresh(); });
+      });
+      new Setting(fields).setName("位置").addDropdown(select => {
+        select.addOption("","正常").addOption("super","上标").addOption("sub","下标");
+        select.setValue(this.style["vertical-align"] || "").onChange(v => { this.style["vertical-align"] = v; refresh(); });
+      });
+      const row = fields.createDiv({cls:"sj-style-switches"});
+      for (const [key,value,label] of [["font-weight","bold","加粗"],["font-style","italic","斜体"],["text-decoration","underline","下划线"]]) {
+        const btn = row.createEl("button",{text:label,attr:{type:"button","aria-pressed":String(!!this.style[key])}});
+        btn.style.setProperty(key,value);
+        btn.onclick = () => {
+          this.style[key] = this.style[key] ? "" : value;
+          btn.setAttr("aria-pressed",String(!!this.style[key]));
+          refresh();
+        };
+      }
+      refresh();
+    };
+    draw();
+    el.createDiv({cls:"sj-tools-desc",text:"样式会以 HTML 写入所选文字。再次打开可修改或还原，阅读视图中可看排版效果。"});
+    const foot = el.createDiv({cls:"modal-button-container"});
+    button(foot,"还原样式",() => { this.style = {}; draw(); });
+    button(foot,"取消",() => this.close());
+    button(foot,"应用",() => {
+      this.close();
+      this.submit(stylePlan(this.target,this.style));
+    },{cls:"mod-cta"});
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class ImageSizeDialog extends Modal {
+  constructor(app,target,submit) { super(app); this.target = target; this.submit = submit; }
+  onOpen() {
+    this.setTitle("调整图片尺寸");
+    const form = this.contentEl.createEl("form",{cls:"sj-style-dialog"});
+    const row = form.createDiv({cls:"sj-image-dims"});
+    const field = (text,value,placeholder) => {
+      const label = row.createEl("label",{text});
+      const input = label.createEl("input",{type:"number",attr:{placeholder,min:"1",max:"99999",step:"1"}});
+      input.value = value;
+      return input;
+    };
+    const width = field("宽度（像素）",this.target.width,"原始宽度");
+    const height = field("高度（像素）",this.target.height,"等比例");
+    const presets = form.createDiv({cls:"sj-style-switches"});
+    for (const size of ["","240","480","720","960"]) {
+      button(presets,size || "恢复原图",() => { width.value = size; height.value = ""; });
+    }
+    form.createDiv({cls:"sj-tools-desc",text:"只填宽度会等比例缩放。只更改笔记中的显示尺寸，保留原图片文件。"});
+    const foot = form.createDiv({cls:"modal-button-container"});
+    button(foot,"取消",() => this.close());
+    foot.createEl("button",{cls:"mod-cta",text:"应用",attr:{type:"submit"}});
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        const plan = this.target.plan(width.value,height.value);
+        this.close();
+        this.submit(plan);
+      } catch (err) { report(err); }
+    };
+    width.focus();
+    width.select();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+function copiedFormat(doc,range) {
+  const target = styleTarget(doc,range);
+  if (target.style) return {style:target.style};
+  const markers = ["highlight","strike","bold","italic","code"].filter(key => inlineSpan(doc,range,key));
+  if (!markers.length) throw Error("请将光标放在加粗、斜体、高亮、删除线、行内代码或自定义样式的文字里。");
+  return {markers};
+}
+
+function paintFormat(doc,range,brush) {
+  if (!brush) throw Error("请先用格式刷复制格式。");
+  const target = styleTarget(doc,range);
+  ensurePlainText(target);
+  if (target.style && range.from !== range.to && doc.sliceString(range.from,range.to) !== target.text &&
+      (range.from !== target.from || range.to !== target.to)) throw Error("请选择这段样式的完整文字。");
+  if (brush.style) return stylePlan(target,brush.style);
+  const keys = brush.markers.filter(id => target.style || !inlineSpan(doc,range,id));
+  if (!keys.length) throw Error("选中文字已使用相同的格式。");
+  const left = keys.map(id => INLINE[id]).join("");
+  const right = keys.reverse().map(id => INLINE[id]).join("");
+  return editPlan(target.from,target.to,left+target.text+right,left.length,left.length+target.text.length);
+}
+
+// Searchable menu with quick pinning. Overflow keeps the user's toolbar order.
+class MoreTools {
+  constructor(panel) {
+    const {toolbar,more} = panel;
+    const doc = more.ownerDocument;
+    const win = doc.defaultView;
+    const box = doc.body.createDiv({cls:"sj-tools-popup",attr:{role:"dialog","aria-label":"更多格式"}});
+    this.box = box;
+    this.panel = panel;
+    this.scope = new win.AbortController();
+    const signal = this.scope.signal;
+    more.setAttr("aria-expanded","true");
+    const anchor = more.getBoundingClientRect();
+    const position = () => {
+      const width = Math.min(300,win.innerWidth-16);
+      box.style.width = width + "px";
+      box.style.left = Math.max(8,Math.min(anchor.right-width,win.innerWidth-width-8)) + "px";
+      const above = anchor.top > win.innerHeight-anchor.bottom && win.innerHeight-anchor.bottom < 340;
+      box.style[above ? "bottom" : "top"] = (above ? win.innerHeight-anchor.top+5 : anchor.bottom+5) + "px";
+      box.style.maxHeight = Math.max(140,Math.min(470,(above ? anchor.top : win.innerHeight-anchor.bottom)-14)) + "px";
+    };
+    position();
+    const search = box.createDiv({cls:"sj-tools-find"});
+    setIcon(search.createSpan(),"search");
+    const input = search.createEl("input",{type:"text",attr:{placeholder:"搜索格式与命令","aria-label":"搜索格式与命令",spellcheck:"false"}});
+    const list = box.createDiv({cls:"sj-tools-options"});
+    const {bar,menu} = toolbar.layout;
+    const overflow = bar.filter(key => panel.controls.get(key)?.hidden);
+    const render = () => {
+      const query = input.value.trim().toLocaleLowerCase();
+      list.empty();
+      const groups = query ? [["搜索结果",[...menu,...bar]]] :
+        [["折叠的工具栏按钮",overflow],[overflow.length ? "更多操作" : "",menu]];
+      for (const [label,keys] of groups) {
+        if (!keys.length) continue;
+        if (!query && label) list.createDiv({cls:"sj-tools-caption",text:label});
+        for (const key of keys) {
+          const item = describeTool(toolbar.app,key);
+          if (query && !(item.label + " " + key).toLocaleLowerCase().includes(query)) continue;
+          const pinned = bar.includes(key);
+          const row = list.createDiv({cls:"sj-tools-option"});
+          const run = row.createEl("button",{cls:"sj-tools-run",attr:{type:"button",title:item.label}});
+          run.onmousedown = ev => ev.preventDefault();
+          toolIcon(run.createSpan({cls:"sj-tool-icon"}),item.icon);
+          run.createSpan({cls:"sj-tool-name",text:item.label});
+          if (TOOL_POPUPS.has(key)) setIcon(run.createSpan({cls:"sj-tool-icon"}),"chevron-right");
+          run.onclick = () => { this.hide(); panel.act(key); };
+          const pin = button(row,pinned ? "移到更多菜单" : "固定到工具栏",() => {
+            this.hide();
+            toolbar.move(key,pinned ? "menu" : "bar");
+          },{cls:"sj-tool-btn sj-tools-pin",icon:pinned ? "pin-off" : "pin",iconOnly:true});
+          pin.onmousedown = ev => ev.preventDefault();
+        }
+      }
+      if (!list.childElementCount) list.createDiv({cls:"sj-tools-empty",text:query ? "没有匹配的操作" : "从自定义设置中添加操作"});
+      list.scrollTop = 0;
+    };
+    input.oninput = render;
+    render();
+    const footer = box.createDiv({cls:"sj-tools-foot"});
+    button(footer,"自定义工具栏",() => { this.hide(); toolbar.customize(); },
+      {cls:"sj-tools-text",icon:"sliders-horizontal"});
+    box.onkeydown = event => {
+      if (event.isComposing) return;
+      if (event.key === "Enter" && event.target === input) {
+        event.preventDefault();
+        list.querySelector(".sj-tools-run")?.click();
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const buttons = [...list.querySelectorAll(".sj-tools-run")];
+        const at = buttons.indexOf(event.target);
+        const index = event.key === "ArrowDown" ? at+1 : at < 0 ? buttons.length-1 : at-1;
+        (buttons[index] || input).focus();
+      }
+    };
+    const outside = ev => {
+      if (!box.contains(ev.target) && !more.contains(ev.target)) this.hide();
+    };
+    doc.addEventListener("pointerdown",outside,{capture:true,signal});
+    doc.addEventListener("focusin",outside,{capture:true,signal});
+    doc.addEventListener("keydown",e => {
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.hide();
+        more.focus();
+      }
+    },{capture:true,signal});
+    win.addEventListener("resize",() => this.hide(),{signal});
+    if (doc.activeElement === more) input.focus();
+  }
+  hide() {
+    this.scope.abort();
+    this.box.remove();
+    this.panel.more.setAttr("aria-expanded","false");
+    if (this.panel.menu === this) this.panel.menu = null;
+  }
+}
+
+class FormatPanel {
+  constructor(toolbar,view) {
+    this.toolbar = toolbar;
+    this.view = view;
+    this.top = true;
+    this.dom = view.dom.ownerDocument.createElement("div");
+    this.dom.className = "sj-format";
+    this.dom.setAttr("role","toolbar");
+    this.dom.setAttr("aria-label","Markdown 格式工具栏");
+    this.controls = new Map();
+    this.buildButtons();
+    toolbar.panels.add(this);
+    this.dom.onkeydown = event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.view.focus();
+        return;
+      }
+      if (!["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) return;
+      event.preventDefault();
+      const all = [...this.controls.values()].filter(el => !el.hidden && !el.disabled);
+      const index = all.indexOf(event.target);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? all.length-1 :
+        (index + (event.key === "ArrowLeft" ? -1 : 1) + all.length) % all.length;
+      all[next]?.focus();
+    };
+  }
+
+  buildButtons() {
+    this.menu?.hide();
+    this.controls.clear();
+    this.dom.empty();
+    let group;
+    for (const key of this.toolbar.layout.bar) {
+      const item = describeTool(this.toolbar.app,key);
+      const btn = this.control(key,item.label,item.icon);
+      if (item.needsLabel) {
+        // A short label distinguishes several pinned commands without their own icons.
+        const name = item.label.split(/[:：]/).pop().trim() || item.label;
+        btn.setText(Array.from(name).slice(0,2).join(""));
+        btn.addClass("sj-f-label");
+      }
+      if (group !== undefined && group !== item.group) btn.addClass("sj-f-start");
+      if (item.unavailable) btn.addClass("sj-tool-offline");
+      group = item.group;
+    }
+    this.more = this.control("more","更多格式与设置","ellipsis");
+    this.control("hide","隐藏工具栏","panel-top-close").addClass("sj-f-hide");
+    this.fit();
+    this.reflect();
+  }
+
+  control(key,label,icon) {
+    const btn = this.dom.createEl("button",{attr:{type:"button","aria-label":label}});
+    toolIcon(btn,icon);
+    setTooltip(btn,label,{placement:"bottom"});
+    if (TOOL_POPUPS.has(key)) btn.setAttr("aria-haspopup",key === "more" ? "dialog" : "menu");
+    btn.onmousedown = event => event.preventDefault();
+    btn.oncontextmenu = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.arrange(key,event);
+    };
+    btn.onclick = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.act(key);
+    };
+    this.controls.set(key,btn);
+    return btn;
+  }
+
+  mount() {
+    this.observer = new ResizeObserver(([entry]) => {
+      if (!entry || this.closed) return;
+      if (this.width !== entry.contentRect.width) this.menu?.hide();
+      this.width = entry.contentRect.width;
+      this.fit();
+    });
+    this.observer.observe(this.dom);
+  }
+  fit() {
+    // Keep More and Hide visible, including when the custom toolbar is empty.
+    let used = 30 * 2 + 2;
+    for (const [key,btn] of this.controls) {
+      if (key === "more" || key === "hide") continue;
+      used += btn.classList.contains("sj-f-start") ? 42 : 32;
+      btn.hidden = used > this.width;
+    }
+  }
+  destroy() {
+    this.closed = true;
+    this.toolbar.panels.delete(this);
+    this.observer?.disconnect();
+    this.menu?.hide();
+  }
+  update(update) {
+    if (update.docChanged || update.selectionSet) this.reflect();
+  }
+  reflect() {
+    const {doc,selection} = this.view.state;
+    const range = selection.main;
+    const parts = lineParts(doc.lineAt(range.from).text);
+    const on = (key,value) => {
+      const button = this.controls.get(key);
+      if (!button) return;
+      const active = String(Boolean(value));
+      if (button.getAttribute("aria-pressed") !== active) button.setAttr("aria-pressed",active);
+    };
+    for (const key of Object.keys(INLINE)) if (this.controls.has(key)) on(key,inlineSpan(doc,range,key));
+    for (const key of ["task","bullet","number"]) on(key,parts.type === key);
+    on("quote",parts.quotes);
+    on("heading",parts.heading);
+  }
+
+  arrange(key,event) {
+    this.menu?.hide();
+    const menu = this.menu = new Menu();
+    const toolbar = this.toolbar;
+    const add = (name,icon,fn) => menu.addItem(item => item.setTitle(name).setIcon(icon).onClick(fn));
+    const index = toolbar.layout.bar.indexOf(key);
+    if (index !== -1) {
+      if (index > 0) add("向左移","arrow-left",() => toolbar.move(key,"bar",index-1));
+      if (index+1 < toolbar.layout.bar.length) add("向右移","arrow-right",() => toolbar.move(key,"bar",index+1));
+      add("移到更多菜单","list-plus",() => toolbar.move(key,"menu",0));
+      add(TOOLS.has(key) ? "隐藏此按钮" : "移除此命令","eye-off",() => toolbar.move(key,"hidden"));
+      menu.addSeparator();
+    }
+    add("自定义工具栏…","sliders-horizontal",() => toolbar.customize());
+    menu.onHide(() => { if (this.menu === menu) this.menu = null; });
+    menu.showAtMouseEvent(event);
+  }
+
+  popup(key) {
+    const toggleOff = key === "more" && this.menu instanceof MoreTools;
+    this.menu?.hide();
+    if (toggleOff) return;
+    if (key === "more") {
+      this.menu = new MoreTools(this);
+      return;
+    }
+    let anchor = this.controls.get(key);
+    if (!anchor || anchor.hidden) anchor = this.more;
+    const rect = anchor.getBoundingClientRect();
+    const menu = this.menu = new Menu();
+    const add = (id,label,icon,checked) => menu.addItem(item => {
+      item.setTitle(label).setIcon(icon).onClick(() => this.act(id));
+      if (checked) item.setChecked(true);
+    });
+    if (key === "heading") {
+      const {doc,selection} = this.view.state;
+      const level = lineParts(doc.lineAt(selection.main.from).text).heading?.[1].length || 0;
+      add("h0","正文","pilcrow",!level);
+      for (let i=1; i<=6; i++) add("h"+i,["","一级标题","二级标题","三级标题","四级标题","五级标题","六级标题"][i],"heading-"+i,i === level);
+    } else if (key === "callout") {
+      const kinds = [["note","笔记","pencil"],["tip","提示","lightbulb"],["warning","警告","triangle-alert"],
+        ["question","问题","circle-help"],["example","示例","list"],["quote","摘录","quote"]];
+      for (const [id,name,icon] of kinds) add("callout:"+id,name,icon);
+      menu.addSeparator();
+      for (const [id,name] of kinds) add("callout:"+id+"-","折叠"+name,"chevron-right");
+    } else if (key === "brush") {
+      add("brushCopy","复制文字格式","pipette");
+      if (this.toolbar.brush) {
+        add("brushApply",this.toolbar.brush.style ? "应用格式（HTML）" : "应用已复制的格式","paintbrush");
+        add("brushClear","清空格式刷","eraser");
+      }
+    } else if (key === "align") {
+      add("align:left","当前列左对齐","align-left");
+      add("align:center","当前列居中","align-center");
+      add("align:right","当前列右对齐","align-right");
+      add("align:auto","恢复默认对齐（源码）","rotate-ccw");
+    }
+    anchor.setAttr("aria-expanded","true");
+    menu.onHide(() => {
+      anchor.setAttr("aria-expanded","false");
+      if (this.menu === menu) this.menu = null;
+    });
+    menu.showAtPosition({x:rect.left,y:rect.bottom+4},this.dom.ownerDocument);
+  }
+
+  // Commands act on the active editor. Fail closed if another split has focus.
+  runCommand(id,info,required = false) {
+    const app = this.toolbar.app;
+    const command = lookupCommand(app,id);
+    if (!command || !app.commands?.executeCommandById) {
+      if (required) throw Error("命令暂不可用，请检查对应插件是否已启用。");
+      return false;
+    }
+    if (app.workspace.activeEditor?.editor !== info.editor) {
+      if (required) throw Error("请先在这篇笔记中放置光标，再执行命令。");
+      return false;
+    }
+    if (command.checkCallback && !command.checkCallback(true)) throw Error("当前位置不能执行「" + command.name + "」。");
+    if (app.commands.executeCommandById(id) === false) throw Error("未能执行「" + command.name + "」。");
+    return true;
+  }
+
+  act(key) {
+    if (this.closed) return;
+    try {
+      const view = this.view;
+      const {doc,selection,readOnly} = view.state;
+      const info = view.state.field(editorInfoField,false);
+      if (TOOL_POPUPS.has(key)) return this.popup(key);
+      if (key === "hide") {
+        this.menu?.hide();
+        this.toolbar.setEnabled(false);
+        new Notice("工具栏已隐藏。右键单击笔记正文可重新显示。",3500);
+        return;
+      }
+      if (readOnly || !info?.editor || !info.file) return;
+      if (view.composing) return;
+      // Focusing the main CodeMirror document ends a live-preview table edit.
+      const inCell = info.editor.inTableCell === true;
+      if (!inCell) view.focus();
+      if (key.startsWith(COMMAND_PREFIX)) return this.runCommand(key.slice(COMMAND_PREFIX.length),info,true);
+      if (key === "undo" || key === "redo") return info.editor[key]();
+      if (key.startsWith("align:") && inCell) {
+        const alignment = key.slice(6);
+        if (alignment === "auto") throw Error("请切换到源码模式，选中目标列后恢复默认对齐。");
+        return this.runCommand("editor:table-col-align-" + alignment,info,true);
+      }
+      let native = NATIVE_ACTIONS[key];
+      if (/^h[0-6]$/.test(key)) native = "set-heading-" + key[1];
+      if (key === "table" && selection.main.empty && !inCell) native = "insert-table";
+      if (key === "clearFormat" && !inCell && selection.main.empty) throw Error("请先选中需要清除格式的文字。");
+      if (native && this.runCommand("editor:" + native,info,key === "clearFormat")) return;
+      if (inCell) throw Error("请把光标移到表格外再执行这项操作。");
+      if (EDITOR_ACTIONS.has(key)) return info.editor.exec(key);
+      if (selection.ranges.length !== 1) {
+        new Notice("请先保留一个选区，可以一次选中多行。");
+        return;
+      }
+      const range = selection.main;
+      if (key === "textStyle" || key === "imageSize") {
+        const file = info.file;
+        const submit = plan => {
+          if (this.closed || view.state.doc !== doc || view.state.readOnly ||
+              view.state.field(editorInfoField,false)?.file !== file) {
+            new Notice("笔记已切换或修改，请重新选择要编辑的内容。");
+            return;
+          }
+          this.apply(plan);
+        };
+        if (key === "imageSize") return new ImageSizeDialog(this.toolbar.app,imageSizeTarget(doc,range),submit).open();
+        const target = styleTarget(doc,range);
+        ensurePlainText(target);
+        return new TextStyleDialog(this.toolbar.app,target,submit).open();
+      }
+      if (key === "brushCopy") {
+        this.toolbar.brush = copiedFormat(doc,range);
+        new Notice("格式已复制。选中目标文字，再用格式刷应用。",3000);
+        return;
+      }
+      if (key === "brushClear") {
+        this.toolbar.brush = null;
+        new Notice("已清空格式刷",1500);
+        return;
+      }
+      if (key === "brushApply") return this.apply(paintFormat(doc,range,this.toolbar.brush));
+      if (["link","wiki","attach","embed","sectionLink"].includes(key)) {
+        const file = info.file;
+        const text = doc.sliceString(range.from,range.to);
+        if (text.includes("\n")) {
+          new Notice("请选择一行内的文字作为链接名称。");
+          return;
+        }
+        const insert = value => {
+          if (this.closed || view.state.doc !== doc || view.state.readOnly ||
+              view.state.field(editorInfoField,false)?.file !== file) {
+            new Notice("原笔记已切换或修改，请重新插入链接。");
+            return;
+          }
+          this.apply(editPlan(range.from,range.to,value,value.length));
+        };
+        const app = this.toolbar.app;
+        const picker = key === "link" ? new WebLinkDialog(app,text,insert) :
+          new LinkFilePicker(app,file.path,key,text,insert);
+        return picker.open();
+      }
+      if (Object.hasOwn(INLINE,key)) return this.apply(inlinePlan(doc,range,key));
+      if (["table","divider","fence"].includes(key)) return this.apply(insertBlock(doc,range,key));
+      if (key.startsWith("align:")) return this.apply(tableAlignPlan(doc,range,key.slice(6)));
+      if (key.startsWith("callout:") || ["mermaid","mathBlock","footnote","comment"].includes(key)) {
+        return this.apply(advancedBlockPlan(doc,range,key));
+      }
+      if (["bullet","task","number","quote"].includes(key) || /^h[0-6]$/.test(key)) this.apply(linePlan(doc,range,key));
+    } catch (err) { report(err); }
+  }
+
+  apply(plan) {
+    this.view.dispatch({...plan,scrollIntoView:true,userEvent:"input.format"});
+    this.view.focus();
+  }
+}
+
+module.exports = Journal;
