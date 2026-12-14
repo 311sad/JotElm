@@ -29,6 +29,17 @@
 
 灰色贴纸表示计划，点亮后代表已完成。可从右栏打卡、补打历史计划，或查看本月底之前的安排。选中全部目标时，可以在当天格内拖动贴纸。上图与笔记报表均使用模拟数据，实际布局会随主题和窗口宽度变化。
 
+## 文件夹保护
+
+右键单个文件夹选择保护方式。安装或升级不会自动加密普通笔记。
+
+- **设置访问密码** 用于在本机防止误看。文件仍为明文，系统文件管理器、原生搜索及其他插件可能显示内容。
+- **加密文件夹（实验性）** 原地加密 Obsidian 识别的笔记和目录内附件，包含子文件夹。文件名和目录结构可见。右键可以解锁、修改密码或选择「永久解除加密」恢复普通文件。旧版 `.jotelm` 私密空间仍可打开。
+
+首次请在测试库中验证完整的加密、编辑、锁定和解密流程。操作前单独备份整个目录并暂停同步。**保管好密码和文件夹里的 `JotElm.folderkey`，任一丢失都可能导致无法恢复。** 修改密码后重新备份。停用或卸载前先永久解除加密。
+
+加密模式会在当前库接管部分 Obsidian 文件读写操作。解锁后其他插件可能读到明文。隐藏文件、目录外附件、旧快照、索引缓存及同步历史不在保护范围内。外部工具写入的明文可能持续到下次解锁。请勿用其他编辑器修改密文。若转换中断，请保留密钥及所有暂存文件，重新解锁核对。
+
 ## 数据、快捷键与隐私
 
 - 报表读取库内的 Markdown 文件和属性。字数按当前正文估算，归到笔记创建日。插件无需账号、付费或联网，无遥测。
@@ -45,6 +56,12 @@ JotElm is a desktop plugin for Obsidian with a Simplified Chinese interface. Exp
 3. Keep `data.json` when updating. It stores your habit records. Quick captures are written to `日记/YYYY-MM-DD.md`. Preferences and drafts use local storage.
 
 JotElm works offline without accounts, payments or telemetry. It reads Markdown in your vault and copies attachments you explicitly select, drop or paste into your vault. The desktop capture window uses Electron and attempts to register the system-wide shortcut `Ctrl/Cmd + Alt + J` while the plugin is enabled.
+
+### Folder protection
+
+Right-click a folder to set a local access password (a visual guard only) or opt into experimental in-place encryption. Validate a complete round trip in a test vault first. Back up the directory separately and pause sync before conversion. Keep both your password and `JotElm.folderkey`. Losing either can prevent recovery. Decrypt the folder before uninstalling.
+
+JotElm wraps selected Vault methods. Other plugins can read unlocked content. Names, hidden files, attachments outside the folder, old snapshots, caches and sync history remain outside this protection. External writes can remain in plaintext until the next unlock. Keep pending files intact if interrupted, then unlock again to check recovery.
 
 ## Source and license
 

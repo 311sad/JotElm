@@ -1,4 +1,4 @@
-const { Plugin, Modal, Menu, Notice, FuzzySuggestModal, Component, ItemView, Platform, MarkdownRenderer, TFile, TFolder, getAllTags, setIcon, moment } = require("obsidian");
+const { Plugin, Modal, Menu, Notice, FuzzySuggestModal, Component, ItemView, FileView, Platform, MarkdownRenderer, TFile, TFolder, getAllTags, setIcon, moment } = require("obsidian");
 const { PluginSettingTab, Setting, editorInfoField, setTooltip } = require("obsidian");
 
 const JOURNALS = "日记";
@@ -172,6 +172,7 @@ class Journal extends Plugin {
     this.ready = false;
     this.live = true;
     this.drafts = new Map();
+    if (Platform.isDesktopApp) this.privacy = this.addChild(new FolderPrivacy(this));
     this.system = new JournalSystem(this);
     this.addChild(this.system);
     if (Platform.isDesktopApp) {
@@ -286,7 +287,32 @@ class Journal extends Plugin {
       for (const panel of this.panels) panel.refresh();
     }, 70);
   }
+  privacyChanged(path) {
+    if (!this.live) return;
+    const ws=this.app.workspace;
+    this.folderBrowser?.privacyChanged();
+    this.contextReads=new WeakMap();
+    this.indexing=new WeakMap();
+    for (const table of [this.pages,this.contexts,this.knownNotes]) {
+      for (const p of table.keys()) if (!path || insideFolder(p,path)) table.delete(p);
+    }
+    for (const [id,file] of this.links) if (!path || insideFolder(file.path,path)) this.links.delete(id);
+    for (const panel of this.panels) panel.refresh();
+    for (const leaf of ws.getLeavesOfType(CHECKIN_REPORT)) {
+      if (leaf.isDeferred || leaf.view?.section==='checkin') continue;
+      leaf.view?.contentEl?.empty();
+      leaf.view?.refresh?.();
+    }
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (hiddenPath(this.app,file.path)) continue;
+      this.rememberNote(file);
+      if (dailyFile(file)) {
+        if (!this.pages.has(file.path)) this.refreshDay(file).catch(report);
+      } else if (!this.contexts.has(file.path)) this.readContext(file).catch(report);
+    }
+  }
   async refreshDay(file) {
+    if (hiddenPath(this.app,file.path)) return;
     const revision = (this.indexing.get(file) || 0) + 1;
     this.indexing.set(file, revision);
     const path = file.path;
@@ -304,6 +330,7 @@ class Journal extends Plugin {
     this.changed();
   }
   rememberNote(file) {
+    if (hiddenPath(this.app,file.path)) return;
     const previous = this.knownNotes.get(file.path);
     const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.["速记来源"];
     if (id === previous) return;
@@ -316,6 +343,7 @@ class Journal extends Plugin {
     this.changed();
   }
   async readContext(file, data) {
+    if (hiddenPath(this.app,file.path)) return;
     const path = file.path;
     const cache = this.app.metadataCache.getFileCache(file);
     const revision = (this.contextReads.get(file) || 0) + 1;
@@ -332,6 +360,7 @@ class Journal extends Plugin {
     this.changed();
   }
   async ensureAnchor(original) {
+    checkAccess(this.app,original.file.path);
     if (!original.id) return this.update(original,{});
     const content = await this.app.vault.read(original.file);
     const current = records(content,original.file).find(item => item.id === original.id);
@@ -352,6 +381,7 @@ class Journal extends Plugin {
       const item = original ? await this.ensureAnchor(original) : null;
       if (!target && !title.trim()) throw Error("请写下要继续想的问题");
       const path = target?.path || folder.prefix() + safeTitle(title) + ".md";
+      checkAccess(this.app,path);
       if (!target && vault.getAbstractFileByPath(path)) throw Error("已有同名问题，请选中已有页面");
       const date = moment().format(dayFormat);
       const use = item ? "- " + date + (reason.trim() ? " · " + reason.trim().replace(/\n/g,"\n  ") : "") + "\n  !" + this.originLink(item,path) : "";
@@ -407,10 +437,12 @@ class Journal extends Plugin {
   async dayFile(date) {
     const vault = this.app.vault;
     const path = JOURNALS + "/" + date + ".md";
+    checkAccess(this.app,path);
     let file = vault.getAbstractFileByPath(path);
     if (file instanceof TFile) return file;
     if (!vault.getAbstractFileByPath(JOURNALS)) await vault.createFolder(JOURNALS);
     const template = vault.getAbstractFileByPath("模板/日记模板.md");
+    if (template) checkAccess(this.app,template.path);
     const content = template instanceof TFile ? (await vault.read(template)).replace(/\{\{(?:date|title)\}\}/g, date) : "[[首页]]\n";
     try { return await vault.create(path, content); }
     catch (e) {
@@ -429,6 +461,7 @@ class Journal extends Plugin {
         const name = safeTitle(stem) + extension;
         const data = await part.file.arrayBuffer();
         const path = await fileManager.getAvailablePathForAttachment(name,sourcePath);
+        checkAccess(this.app,path);
         part.saved = await vault.createBinary(path,data);
       }
       // Vault-relative links remain valid when a capture is promoted into another folder.
@@ -449,6 +482,7 @@ class Journal extends Plugin {
     });
   }
   async update(original, change) {
+    checkAccess(this.app,original.file.path);
     let updated;
     await this.app.vault.process(original.file, source => {
       const item = records(source, original.file).find(r => r.key === original.key);
@@ -469,6 +503,7 @@ class Journal extends Plugin {
   }
   promote(original, title, folder) {
     return this.serialize(async () => {
+      checkAccess(this.app,original.file.path);
       const item = original.id ? records(await this.app.vault.read(original.file), original.file).find(r => r.key === original.key) : await this.update(original, {});
       if (!item) throw Error("原记录已变动，请刷新后重试");
       if (this.links.has(item.id)) return this.links.get(item.id);
@@ -828,6 +863,7 @@ class ContinueModal extends Modal {
         } else {
           const section = subject.kind === "问题" ? "判断记录" : "进展与决定";
           const line = "- " + moment().format("YYYY-MM-DD HH:mm") + " · " + text.replace(/\n/g,"\n  ");
+          checkAccess(this.app,subject.file.path);
           await this.app.vault.process(subject.file,source => appendSection(source,section,line));
           await this.plugin.readContext(subject.file);
         }
@@ -1068,6 +1104,7 @@ class InsightIndex {
     let skipped = 0;
     const attachments = InsightIndex.attachmentFolder(this.app.vault);
     for (const file of this.app.vault.getMarkdownFiles()) {
+      if (hiddenPath(this.app,file.path)) continue;
       const row = this.metadata(file,kind,attachments);
       if (!row) continue;
       if (!row.created) { skipped++; continue; }
@@ -1113,7 +1150,7 @@ function destinationFolder(form,app,kind,legacy) {
   const attachments = InsightIndex.attachmentFolder(vault);
   const folders = new Map([["",null]]);
   select.createEl("option",{text:"根目录",attr:{value:""}});
-  const available = vault.getAllFolders(false).filter(f => f.path && f.path!=="/" &&
+  const available = vault.getAllFolders(false).filter(f => f.path && f.path!=="/" && !hiddenPath(app,f.path) &&
     !InsightIndex.isAttachment(f.path+"/",attachments));
   for (const folder of available.sort((a,b)=>a.path.localeCompare(b.path,"zh-CN",{numeric:true}))) {
     folders.set(folder.path,folder);
@@ -1141,6 +1178,7 @@ function destinationFolder(form,app,kind,legacy) {
     label,
     prefix() {
       const path = select.value;
+      checkAccess(app,path);
       if (path && (vault.getAbstractFileByPath(path)!==folders.get(path) ||
           InsightIndex.isAttachment(path+"/",InsightIndex.attachmentFolder(vault))))
         throw Error("保存位置已变化，请重新选择文件夹。");
@@ -1459,9 +1497,11 @@ class JournalSystem extends Component {
       root.setAttr("aria-label",this.name);
       const top = root.createDiv({cls:"sj-sys-top"});
       const reports = button(top,this.reportTitle,() => this.report(),{cls:"sj-sys-row",icon:"chart-column"});
+      const lockButton=button(top,"立即锁定所有文件夹和私密空间",()=>this.plugin.privacy.lock(),{cls:"sj-sys-icon sj-lock-all",icon:"lock",iconOnly:true});
+      lockButton.classList.toggle("sj-can-lock",Boolean(this.plugin.privacy?.active()));
       button(top,this.name+" 菜单",event => this.navigationMenu(event),{cls:"sj-sys-icon",icon:"ellipsis",iconOnly:true});
       tree.before(root);
-      this.navs.set(tree,{root,reports});
+      this.navs.set(tree,{root,reports,lockButton});
     }
     this.updateNavigation();
   }
@@ -1481,6 +1521,7 @@ class JournalSystem extends Component {
       .onClick(() => Promise.resolve().then(run).catch(report)));
     for (const [key,label,icon] of REPORT_SECTIONS) add(label+"报表",icon,() => this.report(key));
     menu.addSeparator();
+    if (this.plugin.privacy.active()) add("立即锁定全部","lock",()=>this.plugin.privacy.lock());
     add("管理打卡目标","settings-2",() => this.manage());
     menu.addSeparator();
     add("在右侧栏速记","square-pen",() => this.side("quick"));
@@ -2248,6 +2289,7 @@ class InsightPanel {
     this.year = null;
   }
   async open(row,modal) {
+    checkAccess(this.app,row.path);
     const file = this.app.vault.getAbstractFileByPath(row.path);
     if (!file || file!==row.file) throw Error("这篇笔记已移动或删除，请刷新报表。");
     await this.app.workspace.getLeaf("tab").openFile(file);
@@ -2267,6 +2309,9 @@ class InsightPanel {
   showFiles(title,rows,field="created") {
     if (!rows.length) return;
     const popup = new Modal(this.app);
+    const guards=privacyByApp.get(this.app)?.popups;
+    guards?.add(popup);
+    popup.onClose=()=>guards?.delete(popup);
     popup.modalEl.addClass("sj-r-modal");
     popup.setTitle(title);
     const search = popup.contentEl.createEl("input",{attr:{type:"search",placeholder:"搜索标题或路径","aria-label":"搜索标题或路径"}});
@@ -2643,6 +2688,7 @@ class InsightProjectForm extends Modal {
         const path=folder.prefix()+title+".md";
         if (vault.getAbstractFileByPath(path)) throw Error("已有同名项目。");
         const template=vault.getAbstractFileByPath("模板/项目模板.md");
+        if (template) checkAccess(this.app,template.path);
         let body=template ? await vault.cachedRead(template) : "## 怎样算完成\n\n## 进展与决定\n";
         body=body.replaceAll("{{date}}",checkinToday());
         const fields={"类型":"项目","创建":checkinToday(),"状态":"进行中","完成日期":"","下一步":""};
@@ -3715,6 +3761,7 @@ function notePath(folder,name) {
 }
 
 function checkNote(app,file,path = file.path) {
+  checkAccess(app,path);
   if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md" ||
       file.path !== path || app.vault.getAbstractFileByPath(path) !== file) {
     throw Error("笔记已移动或不存在，请重新选择：" + path);
@@ -3776,7 +3823,7 @@ class MoveNotes extends FuzzySuggestModal {
     this.setPlaceholder("把 " + files.length + " 篇笔记移动到…");
   }
   getItems() {
-    return this.app.vault.getAllFolders(true).filter(folder => this.files.some(file => file.parent !== folder));
+    return this.app.vault.getAllFolders(true).filter(folder => !hiddenPath(this.app,folder.path) && this.files.some(file => file.parent !== folder));
   }
   getItemText(folder) { return folder.isRoot() ? "/  根目录" : folder.path; }
   onChooseItem(folder) {
@@ -3884,7 +3931,7 @@ class FolderBrowser extends Component {
     workspace.onLayoutReady(() => {
       if (!this.plugin.live || !this.restore || this.folder) return;
       const folder = vault.getAbstractFileByPath(this.previousPath);
-      if (folder instanceof TFolder) this.open(folder,this.collapsed);
+      if (folder instanceof TFolder && !hiddenPath(this.app,folder.path)) this.open(folder,this.collapsed);
     });
   }
 
@@ -3892,6 +3939,19 @@ class FolderBrowser extends Component {
     this.teardown();
   }
 
+  privacyChanged() {
+    if (!this.folder) return;
+    if (hiddenPath(this.app,this.folder.path)) return this.close();
+    this.revision++;
+    this.actionsMenu?.hide();
+    this.content.clear();
+    this.cards.clear();
+    this.clearSelection();
+    this.list.empty();
+    this.clearFilters();
+    this.count.setText("正在读取笔记…");
+    this.schedule(true);
+  }
   onFolderClick(e) {
     if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const row = e.target.closest?.('.workspace-leaf-content[data-type="file-explorer"] .nav-folder-title[data-path]');
@@ -3901,6 +3961,8 @@ class FolderBrowser extends Component {
   }
 
   open(folder, collapsed = false) {
+    const locked=hiddenPath(this.app,folder.path);
+    if (locked) return this.plugin.privacy.request(locked,"unlock",()=>this.open(folder,collapsed));
     if (!this.panel) this.build();
     const switched = folder !== this.folder;
     const resuming = this.collapsed && !collapsed && !switched;
@@ -4248,7 +4310,7 @@ class FolderBrowser extends Component {
     try {
       const source = await this.app.vault.cachedRead(file);
       const result = {mtime,size,summary:noteSummary(source,file.basename),raw:source.toLocaleLowerCase()};
-      if (this.folder && this.includes(file.path) && size < 250000) {
+      if (this.folder && this.includes(file.path) && !hiddenPath(this.app,file.path) && size < 250000) {
         if (this.content.size >= 160) this.content.delete(this.content.keys().next().value);
         this.content.set(file,result);
       }
@@ -4262,7 +4324,7 @@ class FolderBrowser extends Component {
     const {folder,filter,options} = this;
     const terms = this.query.split(/\s+/).filter(Boolean);
     const searching = terms.length > 0;
-    const files = folderNotes(folder,options.recursive);
+    const files = folderNotes(folder,options.recursive).filter(f=>!hiddenPath(this.app,f.path));
     const entries = [];
     this.title.setText(folder.isRoot() ? this.app.vault.getName() : folder.name);
     this.title.title = folder.path;
@@ -4391,6 +4453,7 @@ class FolderBrowser extends Component {
   }
 
   async moveNotes(files,folder) {
+    checkAccess(this.app,folder.path);
     const {vault,fileManager} = this.app;
     const targets = files.filter(file => file.parent !== folder).map(file => ({
       file, path:file.path, next:notePath(folder,file.name)
@@ -4412,6 +4475,7 @@ class FolderBrowser extends Component {
   }
 
   async copyNote(file,destination = file.parent) {
+    checkAccess(this.app,destination.path);
     const {vault} = this.app;
     const path = file.path;
     const same = file.parent === destination;
@@ -4863,8 +4927,8 @@ class LinkFilePicker extends FuzzySuggestModal {
   }
   getItems() {
     const vault = this.app.vault;
-    if (this.kind === "attach") return vault.getFiles().filter(f => f.extension.toLowerCase() !== "md");
-    return vault.getMarkdownFiles().filter(f => this.kind !== "embed" || f.path !== this.source);
+    if (this.kind === "attach") return vault.getFiles().filter(f => !jefInternal(f.path) && !hiddenPath(this.app,f.path) && !["md","jotelm"].includes(f.extension.toLowerCase()));
+    return vault.getMarkdownFiles().filter(f => !hiddenPath(this.app,f.path) && (this.kind !== "embed" || f.path !== this.source));
   }
   getItemText(file) { return file.path; }
   onChooseItem(file) {
@@ -5047,6 +5111,17 @@ class FormatSettings extends PluginSettingTab {
   }
   display() {
     this.containerEl.empty();
+    const privacy=this.toolbar.plugin.privacy;
+    if (privacy) {
+      new Setting(this.containerEl).setName("隐私保护").setHeading();
+      new Setting(this.containerEl).setName("文件夹保护").setDesc("右键文件夹选择「设置访问密码」防误看，或「加密文件夹」原地保护内容。文件名可见，加密前请备份。");
+      new Setting(this.containerEl).setName("闲置后自动锁定").setDesc("同时锁定访问密码、加密文件夹和旧版私密空间。")
+        .addDropdown(d=>d.addOptions({"5":"5 分钟","15":"15 分钟","30":"30 分钟","0":"仅手动锁定"}).setValue(String(privacy.minutes))
+          .onChange(v=>{privacy.persist(privacy.rules,Number(v));privacy.touched=Date.now();}));
+      if (this.app.vault.getFiles().some(f=>f.extension==="jotelm") || this.app.loadLocalStorage("roadmap-journal:rescue")?.length) new Setting(this.containerEl).setName("旧版私密空间").setDesc("打开已有的 .jotelm 文件或恢复本机加密副本。")
+        .addButton(b=>b.setButtonText("打开").onClick(()=>new SpacePicker(privacy).open()));
+      new Setting(this.containerEl).setName("编辑").setHeading();
+    }
     new Setting(this.containerEl).setName("显示 Markdown 格式工具栏")
       .setDesc("在桌面版笔记正文上方显示排版按钮。阅读视图自动隐藏，也可右键单击正文切换。")
       .addToggle(toggle => toggle.setValue(this.toolbar.enabled).onChange(value => this.toolbar.setEnabled(value)));
@@ -5854,6 +5929,1329 @@ class FormatPanel {
   apply(plan) {
     this.view.dispatch({...plan,scrollIntoView:true,userEvent:"input.format"});
     this.view.focus();
+  }
+}
+
+// JotElm privacy start
+// A local UI guard only. Never writes to the protected folder or changes vault settings.
+const privacyByApp = new WeakMap();
+const GUARD_KEY = "roadmap-journal:folder-privacy-v1";
+const SPACE_VIEW = "roadmap-journal-private-space";
+const insideFolder = (path,root) => path === root || path.startsWith(root + "/");
+const hiddenPath = (app,path) => privacyByApp.get(app)?.locked(path) || "";
+function checkAccess(app,path) {
+  if (hiddenPath(app,path)) throw Error("请先在左侧解锁文件夹。");
+}
+
+async function accessCode(password,salt) {
+  const key = await crypto.subtle.importKey("raw",new TextEncoder().encode(password),"PBKDF2",false,["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",iterations:600000,
+    salt:Uint8Array.from(atob(salt),c=>c.charCodeAt(0))},key,256);
+  return btoa(String.fromCharCode(...new Uint8Array(bits)));
+}
+
+class FolderPrivacy extends Component {
+  constructor(plugin) {
+    super();
+    this.plugin=plugin;
+    this.app=plugin.app;
+    const saved=this.app.loadLocalStorage(GUARD_KEY) || {};
+    this.rules=new Map((Array.isArray(saved.rules)?saved.rules:[]).filter(r=>r?.path && r.salt && r.hash).map(r=>[r.path,r]));
+    this.minutes=[0,5,15,30].includes(saved.minutes)?saved.minutes:5;
+    this.unlocked=new Set();
+    this.spaces=new Set();
+    this.covers=new Map();
+    this.trees=new Map();
+    this.popups=new Set();
+    this.touched=Date.now();
+    this.epoch=0;
+  }
+  persist(rules=this.rules,minutes=this.minutes) {
+    this.app.saveLocalStorage(GUARD_KEY,{minutes,rules:[...rules.values()]});
+    this.rules=rules;
+    this.minutes=minutes;
+  }
+  locked(path) {
+    if (!path) return "";
+    const encrypted=this.encryption?.pathFor(path);
+    if (encrypted && (!this.encryption.sessions.has(encrypted) || this.encryption.busy===encrypted)) return encrypted;
+    if (!this.rules.size) return "";
+    let root="";
+    for (const part of path.split("/")) {
+      root=root?root+"/"+part:part;
+      if (this.rules.has(root) && !this.unlocked.has(root)) return root;
+    }
+    return "";
+  }
+  async apply(path,mode,current,password,valid=()=>true) {
+    const rule=this.rules.get(path), epoch=this.epoch;
+    if (!path || path==="/" || !["unlock","set","change","remove"].includes(mode) ||
+      (mode==="set")===Boolean(rule)) throw Error("文件夹状态已变化，请重新操作。");
+    const parent=this.locked(path);
+    if (parent && parent!==path) throw Error("请先解锁上级文件夹。");
+    if (rule && (!current || await accessCode(current,rule.salt)!==rule.hash)) throw Error("密码不正确。");
+    const next=new Map(this.rules);
+    if (mode==="set" || mode==="change") {
+      if (!password || password.trim().length<4) throw Error("访问密码至少 4 位。");
+      const salt=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+      next.set(path,{path,salt,hash:await accessCode(password,salt)});
+    } else if (mode==="remove") next.delete(path);
+    if (epoch!==this.epoch || !valid()) throw Error("操作已取消，请重试。");
+    this.epoch++;
+    if (mode==="unlock") {
+      this.unlocked.add(path);
+      this.touched=Date.now();
+      this.refresh(path);
+    } else {
+      this.persist(next);
+      this.lock(path);
+    }
+  }
+  lock(path="") {
+    this.epoch++;
+    const encrypted=this.encryption;
+    if (path && encrypted?.roots.has(path)) return encrypted.lock(path).catch(report);
+    const closing=encrypted?.sessions.size?encrypted.lock().catch(report):null;
+    const folderChange=Boolean(path || this.unlocked.size);
+    for (const p of this.unlocked) if (!path || insideFolder(p,path)) this.unlocked.delete(p);
+    for (const v of this.spaces) if (!path || insideFolder(v.file?.path || "",path)) v.seal();
+    if (folderChange) this.refresh(path);
+    else this.sync();
+    return closing;
+  }
+  relocate(from,to) {
+    if (!from || !this.rules.size) return;
+    const next=new Map(this.rules);
+    let changed=false;
+    for (const [p,r] of this.rules) {
+      if (!insideFolder(p,from)) continue;
+      next.delete(p);
+      this.unlocked.delete(p);
+      if (to) {
+        const path=to+p.slice(from.length);
+        next.set(path,{...r,path});
+      }
+      changed=true;
+    }
+    if (changed) this.persist(next);
+    if (changed || this.locked(from) || this.locked(to)) {
+      this.epoch++;
+      this.refresh();
+    }
+  }
+  request(path,mode,after) {
+    if (this.dialog) return;
+    const folder=this.app.vault.getAbstractFileByPath(path);
+    if (!(folder instanceof TFolder)) return;
+    if (this.encryption?.roots.has(path)) return this.cipherDialog(folder,"unlock",after);
+    const titles={set:"设置访问密码",unlock:"解锁文件夹",change:"修改访问密码",remove:"移除访问密码"};
+    const dialog=new PrivacyPrompt(this.app,{
+      title:titles[mode],label:path,current:mode!=="set",fresh:mode==="set" || mode==="change",
+      hint:mode==="unlock"?"": "仅在本机防误看，不加密文件。系统文件管理器、Obsidian 原生搜索及其他插件仍可能显示内容。",
+      action:{set:"设置并锁定",unlock:"解锁",change:"更新并锁定",remove:"移除密码"}[mode],
+      submit:async (old,pw,alive)=>{
+        await this.apply(path,mode,old,pw,()=>alive() && this.app.vault.getAbstractFileByPath(path)===folder);
+        if (mode==="unlock") after?.();
+        else new Notice(mode==="remove"?"已移除访问密码":"文件夹已锁定");
+      }
+    });
+    this.dialog=dialog;
+    dialog.done=()=>{ this.dialog=null; };
+    dialog.open();
+  }
+  cipherDialog(folder,mode,after) {
+    if (this.dialog) return;
+    const enc=this.encryption;
+    const path=folder.path;
+    const creating=mode==="encrypt",remove=mode==="decrypt",change=mode==="change";
+    const title={encrypt:"加密文件夹",unlock:"解锁加密文件夹",change:"修改加密密码",decrypt:"永久解除加密"}[mode];
+    let meter;
+    const count=enc.files(path).length;
+    const hint=creating?
+      "原地加密此目录及子目录中 Obsidian 识别的文件和附件。文件名仍可见。隐藏文件、目录外附件、历史版本和缓存不受保护。请保留 JotElm.folderkey，勿直接编辑密文。":
+      remove?"将全部密文恢复成普通文件并移除密钥。之后新增文件也不再加密。":
+      change?"新密码至少 10 位。请重新备份整个文件夹，旧备份仍可用旧密码打开。":
+      (enc.alerted.has(path)?"上次转换未完成或检测到明文，请保持备份。":"")+"解锁后 Obsidian 可读取内容，磁盘上的原文件仍是密文。新放入的明文会一并加密。";
+    const dlg=new PrivacyPrompt(this.app,{
+      title,label:path+" · "+count+" 个文件",current:!creating,fresh:creating || change,
+      folderCipher:true,danger:remove,hint,
+      extra:form=>{
+        if (creating || remove) {
+          const label=form.createEl("label",{cls:"sj-space-copy"});
+          label.createEl("input",{attr:{type:"checkbox",required:""}});
+          label.createSpan({text:creating?"已备份原件并暂停同步，明白忘记密码无法恢复":"已备份，确认恢复为明文"});
+        }
+        meter=form.createDiv({cls:"sj-lock-hint",attr:{"aria-live":"polite"}});
+      },
+      action:creating?"确认加密":remove?"恢复明文":change?"更新密码":"解锁",
+      submit:async (old,pw,alive)=>{
+        meter.setText("正在验证，请保持窗口打开…");
+        try {
+          await enc.configure(folder,mode,old,pw,alive,(i,n)=>meter.setText("正在核对文件 "+i+" / "+n));
+        } finally {meter.empty();}
+        if (mode==="unlock") after?.();
+        else new Notice(creating?"加密完成，已锁定文件夹。":remove?"文件夹已恢复为明文。":"加密密码已更新。");
+      }
+    });
+    this.dialog=dlg;
+    dlg.done=()=>{this.dialog=null;};
+    dlg.open();
+  }
+  menu(menu,folder) {
+    const p=folder.path,locked=this.locked(p);
+    if (folder.isRoot()) return;
+    const add=(name,icon,run)=>menu.addItem(i=>i.setTitle(name).setIcon(icon).onClick(run));
+    const enc=this.encryption;
+    const root=enc.pathFor(p);
+    if (root) {
+      const target=this.app.vault.getAbstractFileByPath(root);
+      if (enc.alerted.has(root)) add("核对未完成的加密","triangle-alert",()=>this.cipherDialog(target,"unlock"));
+      if (locked) add("解锁加密文件夹","lock-open",()=>this.request(root,"unlock"));
+      else add("立即锁定加密文件夹","lock",()=>this.lock(root));
+      if (root===p) {
+        add("修改加密密码","key-round",()=>this.cipherDialog(target,"change"));
+        add("永久解除加密","shield-off",()=>this.cipherDialog(target,"decrypt"));
+      }
+      return;
+    }
+    if (locked) add("解锁文件夹","lock-open",()=>this.request(locked,"unlock"));
+    else if (this.rules.has(p)) add("立即锁定文件夹","lock",()=>this.lock(p));
+    else if (!enc.related(p)) {
+      add("设置访问密码","lock",()=>this.request(p,"set"));
+      if (![...this.rules.keys()].some(x=>insideFolder(x,p) || insideFolder(p,x)))
+        add("加密文件夹","shield-check",()=>this.cipherDialog(folder,"encrypt"));
+    }
+    if (this.rules.has(p) && (!locked || locked===p)) {
+      add("修改访问密码","key-round",()=>this.request(p,"change"));
+      add("移除访问密码","shield-off",()=>this.request(p,"remove"));
+    }
+  }
+  onload() {
+    privacyByApp.set(this.app,this);
+    this.encryption=new FolderEncryption(this);
+    this.encryption.install();
+    const {workspace,vault}=this.app;
+    this.plugin.registerView(SPACE_VIEW,leaf=>new PrivateSpace(leaf,this));
+    this.plugin.registerExtensions(["jotelm"],SPACE_VIEW);
+    this.plugin.addCommand({id:"private-spaces",name:"打开旧版私密空间或恢复加密副本",callback:()=>new SpacePicker(this).open()});
+    this.plugin.addCommand({id:"privacy-lock",name:"立即锁定所有文件夹和私密空间",callback:()=>this.lock()});
+    this.registerEvent(workspace.on("file-menu",(menu,file)=>{
+      if (file instanceof TFolder) this.menu(menu,file);
+    }));
+    for (const type of ["rename","delete"]) this.registerEvent(vault.on(type,(file,old)=>{
+      if (file instanceof TFolder) this.relocate(type==="delete"?file.path:old,type==="delete"?"":file.path);
+      else if (type==="rename" && (this.locked(old)||this.locked(file.path))) this.refresh();
+    }));
+    for (const type of ["file-open","active-leaf-change","layout-change"]) this.registerEvent(workspace.on(type,()=>this.sync()));
+    workspace.onLayoutReady(()=>{if(this.plugin.live) this.sync();});
+    const listen=doc=>{
+      const activity=()=>{this.touched=Date.now();};
+      for (const type of ["pointerdown","keydown","wheel","input"]) this.registerDomEvent(doc,type,activity,{capture:true,passive:true});
+      for (const type of ["pointerdown","mousedown","click","auxclick","keydown"]) this.registerDomEvent(doc,type,e=>{
+        if ((!this.rules.size && !this.encryption.roots.size) || e.button===2 || (type==="keydown" && !["Enter"," ","ArrowRight"].includes(e.key))) return;
+        const row=e.target?.closest?.('.nav-folder-title[data-path],.nav-file-title[data-path]');
+        const p=this.locked(row?.dataset.path);
+        if (!p || !row.closest('[data-type="file-explorer"]')) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (type==="click" || type==="keydown" || type==="auxclick") {
+          this.request(p,"unlock",()=>{
+            const folder=vault.getAbstractFileByPath(p);
+            if (folder instanceof TFolder) {
+              this.plugin.folderBrowser.open(folder);
+              if (row.isConnected && row.parentElement?.classList.contains("is-collapsed"))
+                row.querySelector(".nav-folder-collapse-indicator,.collapse-icon")?.click();
+            }
+          });
+        }
+      },{capture:true});
+    };
+    listen(document);
+    this.registerEvent(workspace.on("window-open",(_,win)=>listen(win.document)));
+    this.registerInterval(window.setInterval(()=>{
+      if (this.minutes && this.active() && Date.now()-this.touched>=60000*this.minutes) this.lock();
+    },5000));
+  }
+  active() { return Boolean(this.encryption?.sessions.size) || this.unlocked.size>0 || [...this.spaces].some(v=>v.store); }
+  refresh(path="") {
+    for (const popup of this.popups) popup.close();
+    this.sync();
+    this.plugin.privacyChanged(path);
+  }
+  decorate(tree) {
+    for (const row of tree.querySelectorAll(".nav-folder-title[data-path]")) {
+      const p=row.dataset.path;
+      const encrypted=this.encryption.roots.has(p);
+      const pending=encrypted && this.encryption.alerted.has(p);
+      const state=encrypted?(this.encryption.sessions.has(p)?"decrypted":"encrypted"):!this.rules.has(p)?"":this.unlocked.has(p)?"open":"closed";
+      const closed=state==="closed" || state==="encrypted";
+      row.classList.toggle("sj-guard-locked",closed);
+      const badge=row.querySelector(":scope > .sj-guard-badge");
+      const badgeState=pending?state+"-pending":state;
+      if ((badge?.dataset.state||"")===badgeState) continue;
+      badge?.remove();
+      if (state) {
+        const icon=row.createSpan({cls:"sj-guard-badge",attr:{"data-state":badgeState,title:pending?"需要核对，文件夹可能含明文。请解锁以继续。":(encrypted?"文件加密 · ":"访问密码 · ")+(closed?"已锁定，点击解锁":"已解锁，右键可重新锁定")}});
+        setIcon(icon,pending?"triangle-alert":encrypted?(closed?"shield":"shield-check"):(closed?"lock":"lock-open"));
+      }
+    }
+  }
+  sync() {
+    const ws=this.app.workspace;
+    for (const nav of this.plugin.system?.navs.values() || []) nav.lockButton?.classList.toggle("sj-can-lock",this.active());
+    if (!this.rules.size && !this.encryption.roots.size && !this.trees.size && !this.covers.size) return;
+    const trees=new Set(), masked=new Set();
+    ws.iterateAllLeaves(leaf=>{
+      const view=leaf.view, el=view?.containerEl;
+      if (!el) return;
+      if ((this.rules.size || this.encryption.roots.size) && view.getViewType()==="file-explorer") {
+        const tree=el.querySelector(".nav-files-container") || el;
+        trees.add(tree);
+        if (!this.trees.has(tree)) {
+          const observer=new MutationObserver(()=>this.decorate(tree));
+          observer.observe(tree,{childList:true,subtree:true,attributes:true,attributeFilter:["data-path"]});
+          this.trees.set(tree,observer);
+        }
+        this.decorate(tree);
+      }
+      const path=view.file?.path || (leaf.isDeferred && leaf.getViewState()?.state?.file);
+      const root=typeof path==="string" && this.locked(path);
+      if (!root || !el.parentElement) return;
+      if (view instanceof PrivateSpace && view.store && !view.sealing) view.seal();
+      masked.add(el);
+      const old=this.covers.get(el);
+      if (old?.root===root && old.panel.isConnected) return;
+      old?.panel.remove();
+      const panel=el.ownerDocument.createElement("div");
+      panel.className="sj-privacy-cover";
+      el.after(panel);
+      const original=old?.original ?? el.inert;
+      el.inert=true;
+      el.classList.add("sj-privacy-covered");
+      setIcon(panel.createSpan(),"lock");
+      panel.createEl("strong",{text:"文件夹已锁定"});
+      button(panel,"输入密码",()=>this.request(root,"unlock"),{cls:"mod-cta"});
+      this.covers.set(el,{panel,root,original});
+    });
+    for (const [el,cover] of this.covers) if (!masked.has(el)) this.uncover(el,cover);
+    for (const [tree,observer] of this.trees) if (!trees.has(tree)) this.unwatch(tree,observer);
+  }
+  uncover(el,cover) {
+    el.inert=cover.original;
+    el.classList.remove("sj-privacy-covered");
+    cover.panel.remove();
+    this.covers.delete(el);
+  }
+  unwatch(tree,observer) {
+    observer.disconnect();
+    for(const row of tree.querySelectorAll(".sj-guard-locked")) row.classList.remove("sj-guard-locked");
+    for(const badge of tree.querySelectorAll(".sj-guard-badge")) badge.remove();
+    this.trees.delete(tree);
+  }
+  onunload() {
+    this.epoch++;
+    this.encryption?.unload();
+    privacyByApp.delete(this.app);
+    this.dialog?.close();
+    for(const view of this.spaces) view.seal();
+    for(const [el,c] of this.covers) this.uncover(el,c);
+    for(const [tree,o] of this.trees) this.unwatch(tree,o);
+  }
+}
+// JotElm privacy end
+
+// JotElm v1 uses a fixed KDF and cipher. No algorithms or costs from the file.
+class PrivateStore {
+  constructor(vault,file,raw,salt,key,notes) {
+    Object.assign(this,{vault,file,raw,salt,key,notes});
+    this.saving = false;
+  }
+
+  static encode(bytes) {
+    const chunks = [];
+    for (let i=0;i<bytes.length;i+=8192)
+      chunks.push(String.fromCharCode(...bytes.subarray(i,i+8192)));
+    return btoa(chunks.join(""));
+  }
+
+  static decode(text,length) {
+    if (typeof text!=="string" || (length && text.length!==Math.ceil(length/3)*4)) throw Error();
+    const bytes = Uint8Array.from(atob(text),c => c.charCodeAt(0));
+    if ((length ? bytes.length!==length : bytes.length<16) || this.encode(bytes)!==text) throw Error();
+    return bytes;
+  }
+
+  static copy(notes) {
+    const ids = new Set();
+    if (!Array.isArray(notes)) throw Error("私密笔记列表无效。");
+    return Array.from(notes,n => {
+      if (!n || typeof n.id!=="string" || !n.id || ids.has(n.id) ||
+          typeof n.title!=="string" || typeof n.body!=="string" ||
+          !Number.isSafeInteger(n.updated) || n.updated<0) throw Error("私密笔记格式无效。");
+      ids.add(n.id);
+      return {id:n.id,title:n.title,body:n.body,updated:n.updated};
+    });
+  }
+
+  static async derive(password,salt) {
+    if (typeof password!=="string" || !password.trim()) throw Error("请输入私密空间密码。");
+    const bytes = new TextEncoder().encode(password);
+    try {
+      const secret = await crypto.subtle.importKey("raw",bytes,"PBKDF2",false,["deriveKey"]);
+      return await crypto.subtle.deriveKey(
+        {name:"PBKDF2",salt,iterations:600000,hash:"SHA-256"},secret,
+        {name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+    } finally { bytes.fill(0); }
+  }
+
+  static params(salt,iv) {
+    const additionalData = new TextEncoder().encode("JotElm:1:"+this.encode(salt));
+    return {name:"AES-GCM",iv,additionalData,tagLength:128};
+  }
+
+  static async seal(notes,key,salt) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const bytes = new TextEncoder().encode(JSON.stringify(notes));
+    try {
+      const encrypted = await crypto.subtle.encrypt(this.params(salt,iv),key,bytes);
+      return JSON.stringify({format:"JotElm",version:1,salt:this.encode(salt),
+        iv:this.encode(iv),ciphertext:this.encode(new Uint8Array(encrypted))});
+    } finally { bytes.fill(0); }
+  }
+
+  static async create(vault,path,password,notes=[]) {
+    if (!/\.jotelm$/i.test(path)) throw Error("私密空间须使用 .jotelm 扩展名。");
+    const snapshot = this.copy(notes);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const key = await this.derive(password,salt);
+    const raw = await this.seal(snapshot,key,salt);
+    const file = await vault.create(path,raw);
+    return new PrivateStore(vault,file,raw,salt,key,snapshot);
+  }
+
+  static async open(vault,file,password) {
+    const raw = await vault.read(file);
+    let salt,iv,ciphertext;
+    try {
+      const data = JSON.parse(raw);
+      if (data?.format!=="JotElm" || data.version!==1 || Object.keys(data).length!==5) throw Error();
+      salt = this.decode(data.salt,16);
+      iv = this.decode(data.iv,12);
+      ciphertext = this.decode(data.ciphertext);
+    } catch { throw Error("私密空间文件损坏或版本不支持。"); }
+    const key = await this.derive(password,salt);
+    let bytes;
+    try {
+      bytes = new Uint8Array(await crypto.subtle.decrypt(this.params(salt,iv),key,ciphertext));
+      const notes = this.copy(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));
+      return new PrivateStore(vault,file,raw,salt,key,notes);
+    } catch { throw Error("密码错误或私密空间文件已损坏。"); }
+    finally { bytes?.fill(0); }
+  }
+
+  save(notes) { return this.write(notes,null); }
+  async saveCopy(path,notes) {
+    if (!/\.jotelm$/i.test(path)) throw Error("私密空间须使用 .jotelm 扩展名。");
+    if (!this.key) throw Error("私密空间已锁定。");
+    if (this.saving) throw Error("正在保存，请稍后重试。");
+    this.saving = true;
+    try {
+      const raw = await PrivateStore.seal(PrivateStore.copy(notes),this.key,this.salt);
+      if (!this.key) throw Error("私密空间已锁定，未写入。");
+      return await this.vault.create(path,raw);
+    } finally { this.saving = false; }
+  }
+
+  changePassword(newPassword) {
+    if (typeof newPassword!=="string") return Promise.reject(Error("请输入新密码。"));
+    return this.write(this.notes,newPassword);
+  }
+
+  async write(notes,password) {
+    if (!this.key) throw Error("私密空间已锁定。");
+    if (this.saving) throw Error("正在保存，请稍后重试。");
+    this.saving = true;
+    try {
+      const snapshot = PrivateStore.copy(notes);
+      const salt = password===null ? this.salt : crypto.getRandomValues(new Uint8Array(16));
+      const key = password===null ? this.key : await PrivateStore.derive(password,salt);
+      const raw = await PrivateStore.seal(snapshot,key,salt);
+      await this.vault.process(this.file,current => {
+        if (!this.key) throw Error("私密空间已锁定，未写入。");
+        if (current!==this.raw) throw Error("文件已在其他地方更改，未覆盖。请保留当前修改并重新打开。");
+        return raw;
+      });
+      if (this.key) Object.assign(this,{raw,key,salt,notes:snapshot});
+    } finally { this.saving = false; }
+  }
+
+  dispose() {
+    this.key = this.salt = this.raw = null;
+    this.notes = [];
+  }
+}
+
+class PrivacyPrompt extends Modal {
+  constructor(app,options) { super(app); this.options=options; }
+  onOpen() {
+    const o=this.options;
+    this.live=true;
+    this.setTitle(o.title);
+    const form=this.contentEl.createEl("form",{cls:"sj-lock-form",attr:{autocomplete:"off"}});
+    const field=(name,type,autocomplete)=>{
+      const label=form.createEl("label",{text:name});
+      return label.createEl("input",{attr:{type,required:"",autocomplete,spellcheck:"false"}});
+    };
+    if (o.label) form.createEl("strong",{text:o.label});
+    o.extra?.(form,field);
+    const old=o.current && field(o.fresh?"当前密码":"密码","password","current-password");
+    const first=o.fresh && field(o.current?"新密码":o.folderCipher?"加密密码（至少 10 位）":o.space?"空间密码（至少 10 位）":"访问密码（至少 4 位）","password","new-password");
+    const again=o.fresh && field("确认密码","password","new-password");
+    if (o.hint) form.createDiv({cls:"sj-lock-hint",text:o.hint});
+    const error=form.createDiv({cls:"sj-lock-error",attr:{role:"alert"}});
+    const foot=form.createDiv({cls:"sj-lock-actions"});
+    button(foot,"取消",()=>this.close(),{cls:"mod-cancel"});
+    const ok=foot.createEl("button",{cls:o.danger?"mod-warning":"mod-cta",text:o.action,attr:{type:"submit"}});
+    form.onsubmit=async ev=>{
+      ev.preventDefault();
+      if (ok.disabled) return;
+      ok.disabled=true;
+      error.empty();
+      try {
+        if (first && first.value!==again.value) throw Error("两次密码不一致。");
+        if (first && (o.space || o.folderCipher) && first.value.trim().length<10) throw Error("请使用至少 10 位的独立密码。");
+        await o.submit(old?.value,first?.value,()=>this.live);
+        if (this.live) this.close();
+      } catch(e) {
+        if (this.live) {
+          error.setText(e.message || "操作失败，请重试。");
+          if (old) {old.value="";old.focus();}
+        }
+      } finally {ok.disabled=false;}
+    };
+    form.querySelector("input")?.focus();
+  }
+  onClose() {
+    this.live=false;
+    for (const input of this.contentEl.querySelectorAll("input")) input.value="";
+    this.contentEl.empty();
+    this.done?.();
+  }
+}
+
+class SpacePicker extends FuzzySuggestModal {
+  constructor(guard) {
+    super(guard.app);
+    this.guard=guard;
+    this.setPlaceholder("查找旧版私密空间");
+  }
+  getItems() {
+    const backups=this.app.loadLocalStorage("roadmap-journal:rescue") || [];
+    return [...backups,...this.app.vault.getFiles().filter(f=>f.extension==="jotelm" && !this.guard.locked(f.path))];
+  }
+  getItemText(file) {
+    return file instanceof TFile?file.path:"恢复本机加密副本 · "+file.name;
+  }
+  async recover(backup) {
+    const vault=this.app.vault;
+    const file=await vault.create("私密空间-恢复-"+stamp()+".jotelm",backup.raw);
+    if (await vault.read(file)!==backup.raw) throw Error("恢复校验失败，本机副本已保留。");
+    const key="roadmap-journal:rescue";
+    this.app.saveLocalStorage(key,(this.app.loadLocalStorage(key)||[]).filter(b=>b.name!==backup.name));
+    await openSpace(this.guard,file);
+  }
+  onChooseItem(file) {
+    if (!(file instanceof TFile)) return this.recover(file).catch(report);
+    openSpace(this.guard,file).catch(report);
+  }
+}
+
+async function openSpace(guard,file) {
+  checkAccess(guard.app,file.path);
+  const ws=guard.app.workspace;
+  const active=ws.getLeavesOfType(SPACE_VIEW).find(l=>l.view?.file===file);
+  if (active) await ws.revealLeaf(active);
+  else await ws.getLeaf("tab").openFile(file,{active:true});
+}
+
+class PrivateSpace extends FileView {
+  constructor(leaf,guard) {
+    super(leaf);
+    this.guard=guard;
+    this.generation=0;
+    this.navigation=false;
+  }
+  getViewType() {return SPACE_VIEW;}
+  getIcon() {return "vault";}
+  canAcceptExtension(ext) {return ext==="jotelm";}
+  async onLoadFile(file) {
+    this.guard.spaces.add(this);
+    this.contentEl.addClass("sj-private-space");
+    this.lockedScreen(file);
+  }
+  async onUnloadFile() {
+    this.guard.spaces.delete(this);
+    await this.seal(false);
+    this.contentEl.empty();
+  }
+  lockedScreen(file) {
+    const host=this.contentEl;
+    host.empty();
+    const center=host.createDiv({cls:"sj-space-door"});
+    setIcon(center.createSpan(),"vault");
+    center.createEl("h2",{text:file.basename});
+    center.createEl("p",{text:"私密空间已锁定"});
+    button(center,"解锁空间",()=>this.password(false),{cls:"mod-cta"});
+  }
+  password(change) {
+    const file=this.file, gen=this.generation;
+    if (!file || this.dialog || this.sealing) return;
+    checkAccess(this.app,file.path);
+    const dialog=new PrivacyPrompt(this.app,{
+      title:change?"修改空间密码":"解锁私密空间",label:file.basename,current:true,fresh:change,space:true,
+      hint:change?"新密码至少 10 位。旧备份仍使用旧密码，请重新备份。":"密码只在本机验证，忘记密码无法恢复。",
+      action:change?"保存新密码":"解锁",submit:async (old,pw,alive)=>{
+        const store=await PrivateStore.open(this.app.vault,file,old);
+        if ([...this.guard.spaces].some(view=>view!==this && view.store?.file===file)) {
+          store.dispose();
+          throw Error("这个空间已在其他标签页解锁，请先锁定那个标签页。");
+        }
+        if (!alive() || gen!==this.generation || this.guard.locked(file.path) || !this.guard.plugin.live) {
+          store.dispose();
+          return;
+        }
+        if (change) {
+          store.dispose();
+          await this.flush();
+          if (!alive() || gen!==this.generation) return;
+          this.writing=this.store.changePassword(pw);
+          try {await this.writing;} finally {this.writing=null;}
+          new Notice("已更新私密空间密码");
+        } else {
+          this.store=store;
+          this.notes=store.notes.map(n=>({...n}));
+          this.version=0;
+          this.saved=0;
+          this.guard.touched=Date.now();
+          this.guard.sync();
+          this.editor();
+        }
+      }
+    });
+    this.dialog=dialog;
+    dialog.done=()=>{this.dialog=null;};
+    dialog.open();
+  }
+  async flush() {
+    clearTimeout(this.saveTimer);
+    while (this.writing) await this.writing;
+    if (!this.store || this.saved===this.version) return;
+    const version=this.version,store=this.store;
+    this.writing=store.save(this.notes.map(n=>({...n})));
+    try {
+      await this.writing;
+      this.saved=version;
+      if (this.saved===this.version) this.status.setText("已加密保存");
+    } finally {this.writing=null;}
+  }
+  changed() {
+    this.version++;
+    this.status.setText("正在加密…");
+    clearTimeout(this.saveTimer);
+    this.saveTimer=window.setTimeout(()=>this.flush().catch(e=>{
+      this.status?.setText("保存失败，请锁定以另存副本");
+      report(e);
+    }),350);
+  }
+  seal(render=true) {
+    if (this.sealing) return this.sealing;
+    this.generation++;
+    this.dialog?.close();
+    if (!this.store) return Promise.resolve();
+    const store=this.store;
+    const file=store.file;
+    const host=this.contentEl;
+    host.empty();
+    if (render) this.lockedScreen(file);
+    this.sealing=(async ()=>{
+      try {await this.flush();}
+      catch (err) {
+        // Never overwrite another device's edits. Save a separate encrypted conflict copy.
+        try {
+          const path=this.app.vault.getRoot();
+          const copy=await store.saveCopy(notePath(path,"私密空间-冲突副本-"+stamp()+".jotelm"),this.notes);
+          new Notice("未覆盖原文件，已保存加密副本："+copy.path,10000);
+        } catch {
+          try {
+            const raw=await PrivateStore.seal(PrivateStore.copy(this.notes),store.key,store.salt);
+            const key="roadmap-journal:rescue";
+            this.app.saveLocalStorage(key,[...(this.app.loadLocalStorage(key)||[]),{name:stamp(),raw}]);
+            new Notice("写入失败，已在本机暂存加密副本。打开「加密私密空间」重试恢复。",12000);
+          } catch {
+            new Notice("存储空间不足，最新编辑未能保存。请检查磁盘和备份。",0);
+          }
+        }
+      } finally {
+        store.dispose();
+        this.store=null;
+        this.notes=this.status=null;
+        this.sealing=null;
+        if (this.guard.plugin.live) this.guard.sync();
+      }
+    })();
+    return this.sealing;
+  }
+  editor() {
+    const host=this.contentEl;
+    host.empty();
+    const shell=host.createDiv({cls:"sj-space-shell"});
+    const nav=shell.createDiv({cls:"sj-space-nav"});
+    const tools=nav.createDiv({cls:"sj-space-tools"});
+    const search=tools.createEl("input",{attr:{type:"search",placeholder:"搜索私密笔记","aria-label":"搜索私密笔记",autocomplete:"off"}});
+    const list=nav.createDiv({cls:"sj-space-list"});
+    const edit=shell.createDiv({cls:"sj-space-editor"});
+    const bar=edit.createDiv({cls:"sj-space-tools"});
+    this.status=bar.createSpan({text:"已加密保存",cls:"sj-lock-hint"});
+    const icon=(root,text,id,fn)=>button(root,text,fn,{cls:"clickable-icon",icon:id,iconOnly:true});
+    icon(bar,"修改空间密码","key-round",()=>this.password(true));
+    button(bar,"立即锁定",()=>this.seal(),{cls:"sj-space-lock",icon:"lock"});
+    const title=edit.createEl("input",{cls:"sj-space-title",attr:{placeholder:"未命名笔记","aria-label":"标题",autocomplete:"off",spellcheck:"false"}});
+    const body=edit.createEl("textarea",{attr:{placeholder:"写下私密内容…","aria-label":"正文",autocomplete:"off",spellcheck:"false"}});
+    let current;
+    const draw=()=>{
+      list.empty();
+      const query=search.value.trim().toLowerCase();
+      for(const n of this.notes) {
+        if (query && !(n.title+"\n"+n.body).toLowerCase().includes(query)) continue;
+        const row=button(list,n.title || "未命名笔记",()=>choose(n),{cls:"sj-space-row"});
+        row.setAttr("aria-pressed",String(n===current));
+      }
+      if (!list.childElementCount) list.createDiv({cls:"sj-lock-hint",text:query?"没有匹配笔记":"点击 ＋ 新建笔记"});
+    };
+    const choose=n=>{
+      current=n;
+      title.value=n?.title || "";
+      body.value=n?.body || "";
+      title.disabled=body.disabled=!n;
+      del.disabled=!n;
+      draw();
+    };
+    const del=icon(bar,"删除当前笔记","trash-2",()=>{
+      if (!current || this.dialog) return;
+      const dialog=this.dialog=new PrivacyPrompt(this.app,{title:"删除这篇私密笔记？",label:current.title || "未命名笔记",
+        hint:"删除后无法从 Obsidian 回收站恢复。",danger:true,action:"确认删除",submit:async ()=>{
+          await this.flush();
+          if (!this.store || !this.dialog) return;
+          const kept=this.notes.filter(n=>n!==current);
+          this.writing=this.store.save(kept);
+          try {await this.writing;} finally {this.writing=null;}
+          if (this.sealing) return;
+          this.notes=kept;
+          choose(this.notes[0]);
+        }});
+      dialog.done=()=>{this.dialog=null;};
+      dialog.open();
+    });
+    icon(tools,"新建私密笔记","plus",()=>{
+      search.value="";
+      this.notes.unshift({id:stamp(),title:"",body:"",updated:Date.now()});
+      choose(this.notes[0]);
+      title.focus();
+      this.changed();
+    });
+    title.oninput=body.oninput=e=>{
+      if (!current) return;
+      current.title=title.value;
+      current.body=body.value;
+      current.updated=Date.now();
+      if (e.target===title || search.value) draw();
+      this.changed();
+    };
+    search.oninput=draw;
+    title.onkeydown=e=>{if(e.key==="Enter" && !e.isComposing) body.focus();};
+    shell.onkeydown=e=>{
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase()==="s") {
+        e.preventDefault();e.stopPropagation();this.flush().catch(report);
+      }
+    };
+    choose(this.notes[0]);
+  }
+}
+
+// Folder encryption v1. One password-wrapped data key per user-selected folder.
+// File names are unchanged. Obsidian's public Vault methods see plaintext only
+// during an authenticated session. The underlying adapter always sees ciphertext.
+const JEF_HEADER = "JotElm.folderkey";
+const JEF_PART = ".jef-pending";
+const JEF_PREVIOUS = "JotElm.folderkey.previous";
+const JEF_MAGIC = "JotElm:folder:1:";
+const jefText = s=>new TextEncoder().encode(s);
+const jefString = b=>new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(b);
+const jefEqual = (a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
+const jefRandom = n=>crypto.getRandomValues(new Uint8Array(n));
+const jefInternal = p=>p.endsWith("/"+JEF_HEADER) || p.endsWith("/"+JEF_PREVIOUS) || p.endsWith(JEF_PART) || /\.damaged-sj-[a-f0-9]{20}\.jef-bak$/i.test(p);
+const jefEncrypted = bytes=>bytes.length>=JEF_MAGIC.length && JEF_MAGIC.split("").every((c,i)=>bytes[i]===c.charCodeAt(0));
+const jefKey = bytes=>crypto.subtle.importKey("raw",bytes,"AES-GCM",false,["encrypt","decrypt"]);
+
+class FolderCipher {
+  static async wrap(password,raw,id) {
+    const salt=jefRandom(16),iv=jefRandom(12);
+    const wrapping=await PrivateStore.derive(password,salt);
+    const packed=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:jefText(JEF_MAGIC+"key:"+id)},wrapping,raw);
+    return JSON.stringify({format:"JotElm-folder",version:1,id,salt:PrivateStore.encode(salt),
+      iv:PrivateStore.encode(iv),wrapped:PrivateStore.encode(new Uint8Array(packed))});
+  }
+  static async unlock(header,password,nextPassword) {
+    let raw;
+    try {
+      const h=JSON.parse(header);
+      if (h?.format!=="JotElm-folder" || h.version!==1) throw Error();
+      PrivateStore.decode(h.id,16);
+      const key=await PrivateStore.derive(password,PrivateStore.decode(h.salt,16));
+      raw=new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:PrivateStore.decode(h.iv,12),
+        additionalData:jefText(JEF_MAGIC+"key:"+h.id)},key,PrivateStore.decode(h.wrapped,48)));
+      return {id:h.id,key:await jefKey(raw),header:nextPassword?await this.wrap(nextPassword,raw,h.id):header};
+    } catch {throw Error("密码不正确，或文件夹密钥文件损坏。");}
+    finally {raw?.fill(0);}
+  }
+  static async create(password) {
+    const raw=jefRandom(32);
+    try {
+      const header=await this.wrap(password,raw,PrivateStore.encode(jefRandom(16)));
+      return await this.unlock(header,password);
+    } finally {raw.fill(0);}
+  }
+  static async seal(session,bytes) {
+    const iv=jefRandom(12), prefix=JEF_MAGIC+session.id+":";
+    const result=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:jefText(prefix)},session.key,bytes);
+    const output=jefText(prefix+PrivateStore.encode(iv)+":"+PrivateStore.encode(new Uint8Array(result)));
+    if (!jefEqual(await this.open(session,output),bytes)) throw Error("加密回读校验失败，原文件未替换。");
+    return output;
+  }
+  static async open(session,bytes) {
+    try {
+      const text=jefString(bytes),prefix=JEF_MAGIC+session.id+":";
+      if (!text.startsWith(prefix)) throw Error();
+      const parts=text.slice(prefix.length).split(":");
+      if (parts.length!==2) throw Error();
+      return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:PrivateStore.decode(parts[0],12),
+        additionalData:jefText(prefix)},session.key,PrivateStore.decode(parts[1])));
+    } catch {throw Error("密文受损或属于其他文件夹，已停止。请检查备份。");}
+  }
+}
+
+class FolderEncryption {
+  constructor(guard) {
+    this.guard=guard;
+    this.app=guard.app;
+    this.vault=this.app.vault;
+    this.original={};
+    this.restores=[];
+    this.roots=new Set();
+    this.sessions=new Map();
+    this.resources=new Map();
+    this.queue=Promise.resolve();
+    this.alerted=new Set(this.app.loadLocalStorage("roadmap-journal:pending-encryption") || []);
+    this.live=true;
+  }
+  warn(root,pending=true) {
+    if (pending===this.alerted.has(root)) return;
+    if (pending) this.alerted.add(root);
+    else this.alerted.delete(root);
+    try {this.app.saveLocalStorage("roadmap-journal:pending-encryption",[...this.alerted]);}
+    catch {new Notice("未能保存转换状态，请确认磁盘空间并核对加密文件夹。");}
+  }
+  pathFor(path) {
+    if (!this.roots.size || typeof path!=="string" || !path) return "";
+    for (const root of this.roots) if (insideFolder(path,root)) return root;
+    return "";
+  }
+  related(path) {
+    return this.pathFor(path) || [...this.roots].some(p=>insideFolder(p,path));
+  }
+  scan() {
+    const next=new Set();
+    for (const file of this.vault.getFiles()) {
+      if ((file.name===JEF_HEADER || file.name===JEF_PREVIOUS) && file.parent && !file.parent.isRoot()) next.add(file.parent.path);
+    }
+    for (const p of this.roots) {
+      if (next.has(p)) continue;
+      // A missing key must not make an existing encrypted folder writable.
+      if (this.vault.getAbstractFileByPath(p) instanceof TFolder) next.add(p);
+      this.drop(p);
+    }
+    this.roots=next;
+    for (const f of this.vault.getFiles()) if (f.path.endsWith(JEF_PART) && this.pathFor(f.path)) this.warn(this.pathFor(f.path));
+  }
+  files(path) {
+    return this.vault.getFiles().filter(f=>insideFolder(f.path,path) && !jefInternal(f.path));
+  }
+  raw(path) {return this.vault.adapter.readBinary(path).then(b=>new Uint8Array(b));}
+  async checked(file,data) {
+    if (this.vault.getAbstractFileByPath(file.path)!==file || !jefEqual(await this.raw(file.path),data))
+      throw Error("校验失败或文件已在其他地方改动："+file.path);
+  }
+  run(fn) {
+    const result=this.queue.then(()=>{
+      if (!this.live) throw Error("插件已关闭，操作已取消。");
+      return fn();
+    });
+    this.queue=result.catch(()=>{});
+    return result;
+  }
+  async header(root) {
+    const file=this.vault.getAbstractFileByPath(root+"/"+JEF_HEADER);
+    if (!(file instanceof TFile)) throw Error("缺少 "+JEF_HEADER+"，请从备份还原，或核对同目录内的 "+JEF_PREVIOUS+"。");
+    return {file,text:jefString(await this.raw(file.path))};
+  }
+  require(root) {
+    const session=this.sessions.get(root);
+    if (!session || this.busy===root) throw Error("请先解锁文件夹，或等待当前操作完成。");
+    return session;
+  }
+  // Each conversion can be resumed. Only a verified ciphertext is ever staged.
+  async replace(file,expected,output,encrypted,options) {
+    const path=file.path, temp=path+JEF_PART;
+    if (await this.vault.adapter.exists(temp)) throw Error("发现未完成的转换，请重新解锁以核对："+path);
+    const part=await this.original.createBinary(temp,encrypted.slice().buffer);
+    await this.checked(part,encrypted);
+    if (!this.live || file.path!==path) throw Error("操作中断，密文副本已保留。");
+    await this.checked(file,expected);
+    // For text the callback checks again inside Obsidian's write transaction.
+    let transactional=jefEncrypted(expected) && jefEncrypted(output);
+    if (!transactional && file.extension.toLowerCase()==="md") {
+      try {
+        transactional=jefEqual(jefText(jefString(expected)),expected) && jefEqual(jefText(jefString(output)),output);
+      } catch { /* Preserve non-UTF-8 bytes exactly. */ }
+    }
+    if (transactional && this.original.process) {
+      await this.original.process(file,current=>{
+        if (current!==jefString(expected)) throw Error("文件已变化，请重新打开。");
+        return jefString(output);
+      },options);
+    } else {
+      await this.original.modifyBinary(file,output.slice().buffer,options);
+    }
+    await this.checked(file,output);
+    await this.removePart(part,encrypted);
+  }
+  async removePart(part,expected) {
+    if (!part.path.endsWith(JEF_PART) || !jefEncrypted(expected)) throw Error("暂存文件异常，已保留。");
+    await this.checked(part,expected);
+    await this.original.delete(part,true);
+  }
+  async resume(root,session) {
+    for (const part of this.vault.getFiles().filter(f=>insideFolder(f.path,root) && f.path.endsWith(JEF_PART))) {
+      const path=part.path.slice(0,-JEF_PART.length);
+      const pending=await this.raw(part.path);
+      let plain;
+      try { plain=await FolderCipher.open(session,pending); }
+      catch {
+        throw Error("无法验证暂存文件 "+part.path+"。请先备份整个目录，确认原件完整后将暂存文件移到库外保留，再重试。");
+      }
+      const file=this.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) {
+        if (file || await this.vault.adapter.exists(path)) throw Error("恢复路径冲突："+path);
+        const restored=await this.original.createBinary(path,pending.slice().buffer);
+        await this.checked(restored,pending);
+      } else {
+        const current=await this.raw(path);
+        if (!jefEqual(current,pending) && !jefEqual(current,plain)) {
+          let damaged=false;
+          if (jefEncrypted(current)) {
+            try {await FolderCipher.open(session,current);} catch {damaged=true;}
+          }
+          // Preserve both versions, never guess which edit was intended.
+          if (damaged) {
+            const bad=await this.original.createBinary(path+".damaged-"+stamp()+".jef-bak",current.slice().buffer);
+            await this.checked(bad,current);
+            await this.checked(file,current);
+            await this.original.modifyBinary(file,pending.slice().buffer);
+            await this.checked(file,pending);
+            await this.removePart(part,pending);
+            new Notice("已从暂存密文恢复，受损版本保留在 "+bad.path,10000);
+            continue;
+          }
+          const conflict=path+".recovered-"+stamp()+"."+file.extension;
+          const copy=await this.original.createBinary(conflict,pending.slice().buffer);
+          await this.checked(copy,pending);
+          new Notice("保留了不同版本的加密副本："+conflict,10000);
+        }
+      }
+      await this.removePart(part,pending);
+    }
+  }
+  async prepareTabs(root,closing=false) {
+    const leaves=[];
+    this.app.workspace.iterateAllLeaves(leaf=>{
+      const path=leaf.view?.file?.path || (leaf.isDeferred && leaf.getViewState()?.state?.file);
+      if (typeof path==="string" && insideFolder(path,root)) leaves.push(leaf);
+    });
+    for (const leaf of leaves) {
+      if (!leaf.isDeferred && !this.guard.locked(root)) {
+        if (leaf.view instanceof PrivateSpace) await leaf.view.seal();
+        else if (leaf.view.file?.extension==="md") await leaf.view.save?.();
+      }
+    }
+    if (closing) for (const leaf of leaves) leaf.detach();
+  }
+  async configure(folder,mode,password,nextPassword="",alive=()=>true,progress=()=>{}) {
+    const root=folder.path;
+    if (this.transition || !root || folder.isRoot()) throw Error("请等待文件夹操作完成，或选择具体文件夹。");
+    this.transition=true;
+    const epoch=this.guard.epoch;
+    const check=()=>{
+      if (!this.live || !alive() || this.guard.epoch!==epoch ||
+          folder.path!==root || this.vault.getAbstractFileByPath(root)!==folder) throw Error("操作已中止。已处理的文件会在下次解锁时核对。");
+    };
+    try {
+      if (!["encrypt","unlock","change","decrypt"].includes(mode)) throw Error("无效的文件夹操作。");
+      if ((mode==="encrypt" || mode==="change") && (nextPassword||"").trim().length<10) throw Error("加密密码至少 10 位。");
+      if (mode==="encrypt") {
+        if (this.related(root) || [...this.guard.rules.keys()].some(p=>insideFolder(root,p)||insideFolder(p,root)))
+          throw Error("存在重叠保护，请先解除已有保护。");
+        if (this.vault.getFiles().some(f=>insideFolder(f.path,root) && jefInternal(f.path)))
+          throw Error("文件夹中有保留名称或旧密钥，请检查后再试。");
+      } else if (!this.roots.has(root)) throw Error("加密文件夹已变化。");
+      const priorPath=root+"/"+JEF_PREVIOUS;
+      if (await this.vault.adapter.exists(priorPath)) throw Error("有未完成的改密，请先备份目录并核对 "+JEF_HEADER+" 和 "+JEF_PREVIOUS+"。请将旧密钥备份移出目录后重试。");
+      const existing=mode==="encrypt"?null:await this.header(root);
+      const session=existing?await FolderCipher.unlock(existing.text,password,mode==="change"?nextPassword:null)
+        :await FolderCipher.create(nextPassword);
+      check();
+      if (mode==="change") {
+        await this.run(async ()=>{
+          check();
+          const backup=await this.original.create(priorPath,existing.text);
+          await this.checked(backup,jefText(existing.text));
+          try {
+            check();
+            await this.original.process(existing.file,current=>{
+              if (current!==existing.text) throw Error("密钥已变化，请重试。");
+              return session.header;
+            });
+            await this.checked(existing.file,jefText(session.header));
+            await FolderCipher.unlock((await this.header(root)).text,nextPassword);
+          } catch (err) {
+            try {
+              const latest=await this.header(root);
+              if (latest.text===session.header) {
+                await this.original.process(existing.file,raw=>{
+                  if (raw!==session.header) throw Error();
+                  return existing.text;
+                });
+              }
+              await this.checked(existing.file,jefText(existing.text));
+              await this.checked(backup,jefText(existing.text));
+              await this.original.delete(backup,true);
+            } catch {
+              throw Error("改密未完成，已保留 "+JEF_PREVIOUS+" 作为旧密钥备份。请备份整个目录后核对。");
+            }
+            throw err;
+          }
+          await this.checked(backup,jefText(existing.text));
+          await this.original.delete(backup,true);
+          if (this.sessions.has(root)) this.sessions.set(root,session);
+        });
+        return;
+      }
+      await this.prepareTabs(root,true);
+      await this.run(async ()=>{
+        check();
+        this.busy=root;
+        this.warn(root);
+        try {
+          if (!existing) {
+            for (const f of this.files(root)) {
+              check();
+              if (jefEncrypted(await this.raw(f.path))) throw Error("发现已有密文，请先还原原密钥文件："+f.path);
+            }
+            check();
+            await this.original.create(root+"/"+JEF_HEADER,session.header);
+            this.roots.add(root);
+          }
+          if ((await this.header(root)).text!==session.header) throw Error("密钥文件校验失败，未继续转换。");
+          this.drop(root);
+          this.guard.refresh(root);
+          await this.resume(root,session);
+          const files=this.files(root);
+          // Authenticate all existing ciphertext before exposing or converting anything.
+          for (const f of files) {
+            check();
+            const raw=await this.raw(f.path);
+            if (jefEncrypted(raw)) await FolderCipher.open(session,raw);
+          }
+          let i=0;
+          for (const file of files) {
+            check();
+            if (!insideFolder(file.path,root)) throw Error("文件位置已变化，请重试。");
+            progress(++i,files.length);
+            const current=await this.raw(file.path);
+            const encrypted=jefEncrypted(current);
+            const plain=encrypted?await FolderCipher.open(session,current):current;
+            if (mode==="decrypt") {
+              if (encrypted) await this.replace(file,current,plain,current);
+            } else {
+              if (!encrypted) {
+                const output=await FolderCipher.seal(session,plain);
+                check();
+                await this.replace(file,current,output,output);
+              }
+              if (mode==="unlock") this.cache(file,plain);
+            }
+          }
+          check();
+          const list=this.files(root),processed=new Set(files);
+          if (list.length!==files.length || list.some(f=>!processed.has(f))) throw Error("文件列表已变化，请再次解锁核对。");
+          if (mode==="decrypt") {
+            const {file,text}=await this.header(root);
+            if (text!==session.header) throw Error("密钥文件已变化，已停止。");
+            for (const f of list) if (jefEncrypted(await this.raw(f.path))) throw Error("仍有密文，已保留密钥。");
+            check();
+            await this.original.delete(file,true);
+            this.roots.delete(root);
+          } else {
+            if (mode==="unlock") this.sessions.set(root,session);
+          }
+          this.warn(root,false);
+          this.guard.touched=Date.now();
+        } finally {
+          this.busy="";
+          if (this.alerted.has(root) && this.roots.has(root))
+            new Notice("转换未完成，目录可能含明文。请保留所有文件，重新解锁核对或重试解除加密。",12000);
+          if (!this.sessions.has(root)) this.drop(root);
+          if (this.live) this.repaint(root);
+        }
+      });
+    } finally {this.transition=false;}
+  }
+  drop(root) {
+    this.sessions.delete(root);
+    for (const [file,entry] of this.resources) if (entry.root===root) {
+      URL.revokeObjectURL(entry.url);
+      this.resources.delete(file);
+    }
+  }
+  cache(file,bytes) {
+    const mime={png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",
+      avif:"image/avif",pdf:"application/pdf",mp3:"audio/mpeg",ogg:"audio/ogg",m4a:"audio/mp4",wav:"audio/wav",
+      mp4:"video/mp4",webm:"video/webm"}[file.extension.toLowerCase()];
+    if (!mime || typeof mime!=="string") return;
+    if (this.resources.has(file)) URL.revokeObjectURL(this.resources.get(file).url);
+    this.resources.set(file,{root:this.pathFor(file.path),url:URL.createObjectURL(new Blob([bytes],{type:mime}))});
+  }
+  repaint(root) {
+    this.guard.refresh(root);
+  }
+  async lock(root="") {
+    const roots=[...this.sessions.keys()].filter(p=>!root || insideFolder(p,root));
+    for (const p of roots) {
+      try {await this.prepareTabs(p,true);}
+      catch {
+        new Notice("笔记保存失败，文件夹仍处于解锁状态。请先保存编辑再锁定："+p,0);
+        continue;
+      }
+      await this.run(()=>{
+        this.drop(p);
+        this.repaint(p);
+      });
+    }
+  }
+  async plaintext(file,binary) {
+    const root=this.pathFor(file.path), session=this.sessions.get(root);
+    if (!session || this.busy===root) throw Error("文件夹已锁定或正在转换，请先解锁。");
+    const bytes=await FolderCipher.open(session,await this.raw(file.path));
+    if (this.sessions.get(root)!==session) throw Error("文件夹已重新锁定。");
+    return binary?bytes.buffer:jefString(bytes);
+  }
+  async write(method,file,value,options) {
+    const creating=method.startsWith("create"),path=creating?file:file.path,root=this.pathFor(path);
+    const session=this.require(root);
+    const binary=method.endsWith("Binary");
+    if (jefInternal(path)) throw Error("请勿修改加密文件夹的密钥或恢复文件。");
+    return this.run(async ()=>{
+      if (this.require(root)!==session || (!creating && path!==file.path)) throw Error("文件夹状态已变化。");
+      const current=creating?null:await this.raw(path);
+      const before=creating?null:await FolderCipher.open(session,current);
+      if (method==="process") value=value(jefString(before));
+      if (!binary && typeof value!=="string") throw Error("笔记写入内容无效。");
+      let bytes=binary?new Uint8Array(value):jefText(value);
+      if (method.startsWith("append")) {
+        const joined=new Uint8Array(before.length+bytes.length);
+        joined.set(before);joined.set(bytes,before.length);bytes=joined;
+      }
+      if (jefEncrypted(bytes)) throw Error("不能把密文再次保存为正文。");
+      if (before && jefEqual(before,bytes)) return method==="process"?value:undefined;
+      const output=await FolderCipher.seal(session,bytes);
+      if (this.require(root)!==session || !this.live || (!creating && file.path!==path)) throw Error("文件夹已锁定或文件已移动。");
+      if (creating) {
+        file=await this.original.createBinary(path,output.slice().buffer,options);
+        await this.checked(file,output);
+      } else await this.replace(file,current,output,output,options);
+      if (this.sessions.get(root)===session) this.cache(file,bytes);
+      if (creating) return file;
+      if (method==="process") return value;
+    });
+  }
+  async transfer(method,file,dest,options) {
+    const source=file.path,from=this.pathFor(source),to=this.pathFor(dest);
+    if (jefInternal(source) || jefInternal(dest)) throw Error("密钥或恢复文件不能单独移动。");
+    if (from) this.require(from);
+    if (to) this.require(to);
+    if (from && from!==to) throw Error("请先永久解除文件夹加密，再移出文件。");
+    if (file instanceof TFolder) {
+      if (from!==to || this.related(source) && !from) throw Error("请在原位置解密后再移动整个受保护目录。");
+      return this.original[method](file,dest,options);
+    }
+    if (method==="copy") {
+      const bytes=from?await this.plaintext(file,true):await this.vault.adapter.readBinary(source);
+      return this.write("createBinary",dest,bytes,options);
+    }
+    if (from===to) return this.original.rename(file,dest);
+    const session=this.require(to);
+    return this.run(async ()=>{
+      if (file.path!==source || this.require(to)!==session) throw Error("文件位置已变化。");
+      const current=await this.raw(source);
+      if (jefEncrypted(current)) throw Error("不能移入其他文件夹的密文。");
+      const encrypted=await FolderCipher.seal(session,current);
+      await this.checked(file,current);
+      await this.original.rename(file,dest);
+      try {
+        await this.replace(file,current,encrypted,encrypted);
+        this.cache(file,current);
+      } catch (e) {
+        if (jefEqual(await this.raw(dest),current) && !(await this.vault.adapter.exists(source))) {
+          await this.original.rename(file,source);
+        }
+        throw e;
+      }
+    });
+  }
+  wrap(method,fn) {
+    const vault=this.vault, original=vault[method];
+    if (typeof original!=="function") return;
+    const own=Object.hasOwn(vault,method);
+    const base=this.original[method]=original.bind(vault);
+    const installed=(...args)=>this.live && this.roots.size ? fn(...args):base(...args);
+    vault[method]=installed;
+    this.restores.push(()=>{
+      if (vault[method]!==installed) return;
+      if (own) vault[method]=original;
+      else delete vault[method];
+    });
+  }
+  install() {
+    const {vault,guard}=this;
+    this.scan();
+    // Leave the low-level adapter untouched. Only wrap this vault, never its prototype.
+    for (const method of ["read","cachedRead","readBinary"]) this.wrap(method,(file,...rest)=>
+      this.pathFor(file.path) && !jefInternal(file.path)?this.plaintext(file,method==="readBinary"):this.original[method](file,...rest));
+    for (const m of ["modify","modifyBinary","append","appendBinary","process","create","createBinary"]) {
+      this.wrap(m,(file,...rest)=>{
+        const path=typeof file==="string"?file:file.path;
+        return this.pathFor(path)?this.write(m,file,...rest):this.original[m](file,...rest);
+      });
+    }
+    for (const m of ["rename","copy"]) this.wrap(m,(file,dest,options)=>{
+      const p=this.pathFor(file.path);
+      if (file instanceof TFolder && p===file.path && m==="rename" && !this.related(dest) && !this.transition)
+        return this.original.rename(file,dest);
+      if (this.related(file.path) || this.pathFor(dest)) return this.transfer(m,file,dest,options);
+      return this.original[m](file,dest,options);
+    });
+    for (const m of ["delete","trash"]) this.wrap(m,(file,...rest)=>{
+      const root=this.pathFor(file.path);
+      if ((root && (!this.sessions.has(root) || jefInternal(file.path))) ||
+        (file instanceof TFolder && [...this.roots].some(r=>insideFolder(r,file.path))))
+        return Promise.reject(Error("请先解除文件夹加密，不能直接删除密钥或整个加密目录。"));
+      return this.original[m](file,...rest);
+    });
+    this.wrap("getResourcePath",(file,...rest)=>{
+      const root=this.pathFor(file.path);
+      if (!root) return this.original.getResourcePath(file,...rest);
+      return this.sessions.has(root)?this.resources.get(file)?.url || "about:blank":"about:blank";
+    });
+    for (const type of ["create","rename","delete","modify"]) {
+      guard.registerEvent(vault.on(type,(file,old)=>this.changed(type,file,old)));
+    }
+    this.app.workspace.onLayoutReady(()=>{
+      if (!this.live) return;
+      this.scan();
+      guard.sync();
+      if ([...this.roots].some(root=>this.alerted.has(root)))
+        new Notice("部分加密文件夹需要核对，可能含有明文。请解锁带提醒的文件夹。",10000);
+    });
+  }
+  changed(type,file,old) {
+    if (!this.live) return;
+    if (file instanceof TFolder) {
+      if (type==="rename" || type==="delete") {
+        let moved=false;
+        for (const root of [...this.roots]) if (insideFolder(root,old || file.path)) {
+          const session=this.sessions.get(root);
+          if (this.alerted.has(root)) {
+            this.warn(root,false);
+            if (type==="rename") this.warn(file.path+root.slice(old.length));
+          }
+          this.drop(root);
+          this.roots.delete(root);
+          if (type==="rename") {
+            const next=file.path+root.slice(old.length);
+            this.roots.add(next);
+            if (session) this.sessions.set(next,session);
+          }
+          moved=true;
+        }
+        if (moved) this.guard.refresh();
+      }
+      return;
+    }
+    if (file.name===JEF_HEADER || old?.endsWith?.("/"+JEF_HEADER)) {
+      if (type==="rename" && old?.endsWith?.("/"+JEF_HEADER) && this.roots.has(file.parent?.path)) return;
+      if (!this.busy && !this.transition) {
+        this.scan();
+        const p=this.pathFor(old || file.path);
+        if (p) {this.drop(p);this.guard.refresh(p);}
+      }
+      return;
+    }
+    if (type==="delete" || jefInternal(file.path)) return;
+    const root=this.pathFor(file.path);
+    if (!root || this.busy===root) return;
+    // External or synchronised writes bypass Vault. Never auto-convert a
+    // directory merely because someone synced a marker into it.
+    this.run(async ()=>{
+      if (this.vault.getAbstractFileByPath(file.path)!==file || this.pathFor(file.path)!==root || jefInternal(file.path)) return;
+      const raw=await this.raw(file.path);
+      const session=this.sessions.get(root);
+      if (jefEncrypted(raw)) return;
+      if (!session) {
+        if (!this.alerted.has(root)) {
+          this.warn(root);
+          this.guard.sync();
+          new Notice("加密目录中发现外部写入的明文，请解锁核对并加密："+root,12000);
+        }
+        return;
+      }
+      const encrypted=await FolderCipher.seal(session,raw);
+      if (this.sessions.get(root)!==session || this.pathFor(file.path)!==root) return;
+      await this.replace(file,raw,encrypted,encrypted);
+      this.cache(file,raw);
+    }).catch(e=>{this.warn(root);this.guard.sync();report(e);});
+  }
+  unload() {
+    // Do not leave decrypted native tabs editable after the write hooks disappear.
+    if (this.sessions.size) {
+      const leaves=[];
+      this.app.workspace.iterateAllLeaves(l=>{
+        if (this.sessions.has(this.pathFor(l.view?.file?.path))) leaves.push(l);
+      });
+      for (const l of leaves) l.detach();
+    }
+    this.live=false;
+    for (const root of this.sessions.keys()) this.drop(root);
+    for (const restore of this.restores.reverse()) restore();
+    this.restores.length=0;
   }
 }
 
