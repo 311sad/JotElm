@@ -951,7 +951,7 @@ button.sj-h-button .sj-icon svg { display:block; width:16px; height:16px; stroke
 .sj-h-key { margin-top:10px; gap:12px; justify-content:flex-end; flex-wrap:wrap; font-size:12px; color:var(--h-muted); }
 .sj-h-key .sj-h-tip { margin-right:auto; }
 
-/* Fridge magnets: one tap flips the check, a drag moves only the illustration. */
+/* Fridge magnets can be arranged within a cell or moved to another date. */
 .sj-m-art {
   display:inline-block; width:31px; height:31px; flex:none; position:relative;
   background-position:center; background-repeat:no-repeat; background-size:contain; vertical-align:middle;
@@ -965,7 +965,7 @@ button.sj-h-button .sj-icon svg { display:block; width:16px; height:16px; stroke
 .sj-m-board { position:relative; pointer-events:none; }
 .sj-m-board button.sj-m-pin {
   position:absolute; width:var(--m-size); height:var(--m-size); display:block; padding:0; pointer-events:auto;
-  border:0; cursor:pointer; background:transparent; overflow:visible; touch-action:pan-y; user-select:none;
+  border:0; cursor:grab; background:transparent; overflow:visible; touch-action:none; user-select:none;
 }
 .sj-m-board .sj-m-pin:enabled:hover { background-color:transparent; z-index:2; }
 .sj-m-board .sj-m-art { width:100%; height:100%; display:block; transform:rotate(var(--m-angle)); }
@@ -976,7 +976,17 @@ button.sj-h-button .sj-icon svg { display:block; width:16px; height:16px; stroke
   opacity:.52; filter:grayscale(1) contrast(.75);
 }
 .sj-m-pin:enabled:is(:hover,:focus-visible) .sj-m-art { opacity:1; transform:translateY(-2px) scale(1.18) rotate(0); }
-.sj-m-board .sj-m-pin.is-moving { cursor:grabbing; z-index:3; }
+.sj-m-board button.sj-m-pin.is-moving { pointer-events:none; z-index:4; }
+.sj-h-dates.is-dragging, .sj-h-dates.is-dragging button { cursor:grabbing; }
+.sj-h-dates.is-dragging .sj-m-day.is-blocked button { cursor:not-allowed; }
+.sj-h-dates .sj-m-day:is(.is-drop,.is-blocked) { --drop-color:var(--h-accent); }
+.sj-h-dates .sj-m-day.is-blocked { --drop-color:var(--text-error); }
+.sj-h-dates.is-dragging .sj-m-day:is(.is-drop,.is-blocked) button.sj-h-date {
+  box-shadow:inset 0 0 0 2px var(--drop-color); border-radius:8px;
+  background:color-mix(in srgb,var(--drop-color) 12%,var(--h-surface));
+}
+.sj-m-undo { display:flex; align-items:center; gap:14px; }
+.sj-m-undo button.sj-link { color:inherit; background:transparent; box-shadow:none; border:0; padding:3px; text-decoration:underline; flex:none; }
 .sj-m-pin.is-moving .sj-m-art { transform:scale(1.18) rotate(-9deg); opacity:1; }
 @media (prefers-reduced-motion:no-preference) {
   .sj-m-pin .sj-m-art,.sj-m-pair .sj-m-art,.sj-m-option .sj-m-art { transition:transform .15s ease-out,opacity .15s; }
@@ -1214,6 +1224,8 @@ button.sj-h-lane {
   .sj-h-point > span { font-size:10px; }
 }
 @container sj-side (max-width:340px) {
+  .sj-h-sidebody .sj-h-tabs button { padding-inline:6px; }
+  .sj-h-sidebody > .sj-h-row:first-child { flex-wrap:wrap; gap:5px; }
   .sj-h-quick .sj-hint { order:3; flex:1 0 100%; }
   .sj-h-sidebody .sj-h-footer button { padding-inline:7px; font-size:12px; }
 }
@@ -1358,7 +1370,7 @@ button.sj-h-lane {
 .sj-r-category > span:first-of-type { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .sj-r-category b { font-weight:500; text-align:right; }
 .sj-r-category small { font-size:11px; color:var(--h-muted); text-align:right; }
-.sj-r-status .sj-r-category { grid-template-columns:minmax(55px,22%) 1fr 48px; padding-block:10px; font-size:13px; }
+.sj-r-status .sj-r-category { grid-template-columns:minmax(80px,28%) 1fr 48px; padding-block:10px; font-size:13px; }
 .sj-r-status-track { background:var(--h-wash); height:8px; border-radius:4px; }
 .sj-r-status-track i { display:block; border-radius:inherit; height:100%; background:var(--category); }
 .sj-r-mix .sj-r-unknown { justify-content:start; padding:0; height:auto; white-space:normal; font-size:12px; }

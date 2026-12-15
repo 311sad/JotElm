@@ -2,7 +2,7 @@
 
 用一张热力图找回写过的笔记，用一枚冰箱贴记录今天的习惯。JotElm 在 Obsidian 桌面端提供笔记与项目报表、打卡月历、速记、文件夹中栏和 Markdown 工具栏。
 
-**简体中文界面** · Obsidian Desktop 1.8.7+ · [下载最新版本](https://github.com/ShaneYa0/JotElm/releases/latest) · [English guide](#english-guide)
+**简体中文 / English** · Obsidian Desktop 1.8.7+ · [下载最新版本](https://github.com/ShaneYa0/JotElm/releases/latest) · [English guide](#english-guide)
 
 ![使用示例数据展示年度笔记热力图和按文件夹分组的字数分布](./images/notes.png)
 
@@ -11,6 +11,7 @@
 1. 从 [GitHub Releases](https://github.com/ShaneYa0/JotElm/releases/latest) 下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`。
 2. 在你的库中创建 `.obsidian/plugins/roadmap-journal/`，把三个文件直接放进去。目录名沿用插件的内部标识。
 3. 重新加载 Obsidian，在「设置 → 第三方插件」中启用 **JotElm**。
+4. 界面默认跟随 Obsidian。可在「设置 → JotElm → 界面语言」中选择简体中文或 English。切换语言会保留已有笔记、文件夹名称和打卡记录。
 
 升级时只替换上述三个文件。请保留 `data.json`，里面有你的打卡目标和记录。建议先在测试库中体验，并定期备份笔记和插件数据。
 
@@ -27,7 +28,11 @@
 
 ![使用示例数据展示打卡月历与右侧清单](./images/habits.png)
 
-灰色贴纸表示计划，点亮后代表已完成。可从右栏打卡、补打历史计划，或查看本月底之前的安排。选中全部目标时，可以在当天格内拖动贴纸。上图与笔记报表均使用模拟数据，实际布局会随主题和窗口宽度变化。
+灰色贴纸表示计划，点亮后代表已完成。可从右栏打卡、补打历史计划，或查看本月底之前的安排。上图与笔记报表均使用模拟数据，实际布局会随主题和窗口宽度变化。
+
+- 把贴纸拖到另一格，或右键选择「移到其他日期…」跨月改期。只移动这一次，后续循环照旧。选中全部目标时，仍可在同一格内调整位置。
+- 今天补记了昨天的打卡？把彩色贴纸拖到昨天同一目标的灰色贴纸上，昨天点亮，今天恢复待打卡。已完成的记录不能移到未来，也不会覆盖另一条完成记录。
+- 右键「删除这一次」可移除当天的计划和完成记录。移动或删除后，可在提示中点「撤销」。
 
 ## 文件夹保护
 
@@ -49,11 +54,12 @@
 
 ## English guide
 
-JotElm is a desktop plugin for Obsidian with a Simplified Chinese interface. Explore project and note activity, open notes from a heatmap, customize a Markdown toolbar, and track habits with weekly or repeating schedules.
+JotElm is a desktop plugin for Obsidian in English and Simplified Chinese. Explore project and note activity, open notes from a heatmap, customize a Markdown toolbar, and track habits with weekly or repeating schedules.
 
 1. Download the three release assets from [the latest release](https://github.com/ShaneYa0/JotElm/releases/latest) and place them in `.obsidian/plugins/roadmap-journal/` inside your vault.
-2. Reload Obsidian and enable JotElm in Community plugins. Open **JotElm 报表** for projects, notes and habits. Use **记一条** to capture a thought.
-3. Keep `data.json` when updating. It stores your habit records. Quick captures are written to `日记/YYYY-MM-DD.md`. Preferences and drafts use local storage.
+2. Reload Obsidian and enable JotElm in Community plugins. Under **Settings → JotElm → Language**, follow Obsidian or select English or Simplified Chinese.
+3. Open **JotElm reports** for projects, notes and habits. Drag a sticker to reschedule one occurrence, or right-click it to move or delete it. To correct a late check-in, drag a completed sticker onto the same goal’s gray sticker on the intended date. Use **Undo** in the notification to reverse the change.
+4. Use **Quick capture** to save a thought to `Journal/YYYY-MM-DD.md`. JotElm also recognizes the existing `日记` folder and Chinese capture headings. Keep `data.json` when updating. It stores your habit records. Preferences and drafts use local storage.
 
 JotElm works offline without accounts, payments or telemetry. It reads Markdown in your vault and copies attachments you explicitly select, drop or paste into your vault. The desktop capture window uses Electron and attempts to register the system-wide shortcut `Ctrl/Cmd + Alt + J` while the plugin is enabled.
 

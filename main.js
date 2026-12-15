@@ -1,10 +1,82 @@
 const { Plugin, Modal, Menu, Notice, FuzzySuggestModal, Component, ItemView, FileView, Platform, MarkdownRenderer, TFile, TFolder, getAllTags, setIcon, moment } = require("obsidian");
-const { PluginSettingTab, Setting, editorInfoField, setTooltip } = require("obsidian");
+const { PluginSettingTab, Setting, editorInfoField, setTooltip, getLanguage } = require("obsidian");
+
+// Language is a per-device preference, never part of a note or a check-in record.
+const LANGUAGE_KEY = "roadmap-journal:language";
+let uiEnglish = false;
+function t(zh,en) { return uiEnglish ? en : zh; }
+
+function useLanguage(value) {
+  const choice = value === "zh" || value === "en" ? value : "auto";
+  const locale = choice === "auto"
+    ? (typeof getLanguage === "function" ? getLanguage() : globalThis.document?.documentElement?.lang || "zh")
+    : choice;
+  uiEnglish = !/^zh(?:$|[-_])/i.test(locale);
+  return choice;
+}
+
+function renderLanguageSetting(tab) {
+  const plugin = tab.toolbar.plugin;
+  new Setting(tab.containerEl)
+    .setName(t("界面语言 / Language","Language / 界面语言"))
+    .setDesc(t("仅更改本机此仓库中的 JotElm 界面，保留已有笔记和文件夹名称。",
+      "Applies to JotElm in this vault on this device. Existing notes and folder names stay unchanged."))
+    .addDropdown(dropdown => dropdown.addOptions({auto:t("跟随 Obsidian","Follow Obsidian"),zh:"简体中文",en:"English"})
+      .setValue(plugin.language || "auto")
+      .onChange(value => {
+        plugin.app.saveLocalStorage(LANGUAGE_KEY,value);
+        const previous = uiEnglish;
+        plugin.language = useLanguage(value);
+        tab.display();
+        if (previous !== uiEnglish) plugin.renderLanguage();
+      }));
+}
+
+function weekdayLabel(i,short=false) {
+  if (uiEnglish) return short ? "MTWTFSS"[i] : ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][i];
+  return (short ? "" : "周")+"一二三四五六日"[i];
+}
+function kindLabel(kind) {
+  return uiEnglish ? ({"项目":"Project","问题":"Question","笔记":"Note","打卡":"Check-in","速记":"Quick capture","记录":"Capture","日记":"Journal"}[kind] || kind) : kind;
+}
+function actionLabel(action) {
+  return uiEnglish ? ({"记进展":"Log progress","补判断":"Add insight","更新下一步":"Update next step","今天再想":"Follow up today"}[action] || action) : action;
+}
+
+// Keep registered IDs, shortcuts and callbacks stable when the language changes.
+function localizedCommand(plugin,options) {
+  const {name} = options;
+  const title = name();
+  const command = plugin.addCommand({...options,name:title});
+  if (!command?.name || !plugin.languageUpdates) return;
+  const prefix = command.name.endsWith(title) ? command.name.slice(0,-title.length) : "";
+  plugin.languageUpdates.push(() => { command.name = prefix + name(); });
+}
+function localizedRibbon(plugin,icon,name,callback) {
+  const el = plugin.addRibbonIcon(icon,name(),callback);
+  if (el?.setAttr) plugin.languageUpdates?.push(() => el.setAttr("aria-label",name()));
+}
 
 const JOURNALS = "日记";
 const NOTES = "03 资源";
 const SECTION = "随手记";
-const journalHeadings = new Set([SECTION, "今天值得记住的事", "哪条笔记派上了用场"]);
+const sectionLabels = new Map([
+  [SECTION,"Quick captures"],["判断记录","Insights"],["进展与决定","Progress and decisions"],
+  ["引用与依据","References"],["打卡记录","Check-ins"]
+]);
+const journalHeadings = new Set([SECTION, sectionLabels.get(SECTION), "今天值得记住的事", "哪条笔记派上了用场",
+  "Worth remembering today", "Notes I used today"]);
+
+// Reuse an existing journal across language changes. Do not rename or migrate vault data.
+function journalDirectory(vault,date) {
+  const folders = [JOURNALS,"Journal"];
+  return folders.find(path => vault.getAbstractFileByPath(path+"/"+date+".md") instanceof TFile) ||
+    folders.find(path => vault.getAbstractFileByPath(path) instanceof TFolder) || t(JOURNALS,"Journal");
+}
+function nextField(fm) {
+  return ["下一步","next","nextaction"].find(key => Object.hasOwn(fm,key)) ||
+    (Object.hasOwn(fm,"类型") ? "下一步" : Object.hasOwn(fm,"type") ? "next" : t("下一步","next"));
+}
 const dayFormat = "YYYY-MM-DD";
 const FLOAT_VIEW = "roadmap-journal-capture";
 const GLOBAL_KEY = "CommandOrControl+Alt+J";
@@ -18,7 +90,7 @@ function electronRemote(win) {
 }
 
 function dailyFile(file) {
-  return file instanceof TFile && /^日记\/\d{4}-\d{2}-\d{2}\.md$/.test(file.path);
+  return file instanceof TFile && /^(?:日记|Journal)\/\d{4}-\d{2}-\d{2}\.md$/.test(file.path);
 }
 
 function stamp() {
@@ -79,6 +151,8 @@ function itemLine(item) {
 }
 
 function sectionBounds(lines, name) {
+  const pair = [...sectionLabels].find(([zh,en]) => name === zh || name === en);
+  const headings = (pair || [name]).map(label => "## " + label);
   let start = -1;
   let fence = "";
   for (let i = 0; i < lines.length; i++) {
@@ -90,7 +164,7 @@ function sectionBounds(lines, name) {
     }
     if (fence || !/^#{1,2} /.test(lines[i])) continue;
     if (start >= 0) return {start, end:i};
-    if (lines[i].trimEnd() === "## " + name) start = i + 1;
+    if (headings.includes(lines[i].trimEnd())) start = i + 1;
   }
   return {start, end:lines.length};
 }
@@ -99,7 +173,10 @@ function appendSection(source, name, block) {
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const lines = source.split(/\r?\n/);
   const {start,end} = sectionBounds(lines,name);
-  if (start < 0) return source.trimEnd() + eol + eol + "## " + name + eol + eol + block.replace(/\n/g,eol) + eol;
+  if (start < 0) {
+    const heading = uiEnglish ? sectionLabels.get(name) || name : name;
+    return source.trimEnd() + eol + eol + "## " + heading + eol + eol + block.replace(/\n/g,eol) + eol;
+  }
   let pos = end;
   while (pos > start && !lines[pos-1].trim()) pos--;
   lines.splice(pos,0,...(pos === start ? [""] : []),...block.split("\n"));
@@ -121,7 +198,7 @@ function latestEntry(source, heading) {
 const PROJECTS = "01 项目";
 const QUESTIONS = NOTES + "/问题";
 function contextKind(file, cache) {
-  if (/^(模板|04 归档|附件)\//.test(file.path)) return "";
+  if (/^(模板|04 归档|附件|Templates|04 Archive|Attachments)\//.test(file.path)) return "";
   const type = String(cache?.frontmatter?.类型 || cache?.frontmatter?.type || "").trim();
   if (/^(项目|project)$/i.test(type)) return "项目";
   if (/^(问题|question)$/i.test(type)) return "问题";
@@ -137,7 +214,7 @@ function plainExcerpt(text) {
 
 function safeTitle(input) {
   const clean = input.replace(/[\x00-\x1f<>:"/\\|?*#\[\]\^]/g, " ").trim().replace(/\s+/g, " ").slice(0, 80).replace(/[. ]+$/, "");
-  if (!clean) return "未命名想法";
+  if (!clean) return t("未命名想法","Untitled idea");
   return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
 }
 
@@ -161,6 +238,8 @@ function button(parent, label, run, options = {}) {
 
 class Journal extends Plugin {
   async onload() {
+    this.language = useLanguage(this.app.loadLocalStorage(LANGUAGE_KEY));
+    this.languageUpdates = [];
     this.pages = new Map();
     this.contexts = new Map();
     this.contextReads = new WeakMap();
@@ -177,22 +256,23 @@ class Journal extends Plugin {
     this.addChild(this.system);
     if (Platform.isDesktopApp) {
       this.folderBrowser = this.addChild(new FolderBrowser(this));
-      this.addChild(new FormatToolbar(this));
+      this.formatToolbar = this.addChild(new FormatToolbar(this));
+      this.addSettingTab(new FormatSettings(this.formatToolbar));
       this.registerView(FLOAT_VIEW, leaf => new FloatingCapture(leaf, this));
-      this.addCommand({id:"float", name:"打开桌面速记小窗", callback:() => this.openFloat().catch(report)});
+      localizedCommand(this,{id:"float", name:() => t("打开桌面速记小窗","Open floating quick capture"), callback:() => this.openFloat().catch(report)});
       this.remote = electronRemote(window);
       this.enableGlobalShortcut();
     }
-    this.addCommand({id:"open-question",name:"新建问题页",callback:() => new SourceModal(this).open()});
+    localizedCommand(this,{id:"open-question",name:() => t("新建问题页","New question"),callback:() => new SourceModal(this).open()});
     const quick = () => new QuickCapture(this).open();
-    this.addRibbonIcon("square-pen", this.manifest.name+" · 记一条", quick);
-    this.addCommand({id:"capture", name:"记一条", callback:quick, hotkeys:[{modifiers:["Mod","Shift"],key:"J"}]});
+    localizedRibbon(this,"square-pen", () => this.manifest.name+t(" · 记一条"," · Quick capture"), quick);
+    localizedCommand(this,{id:"capture", name:() => t("记一条","Quick capture"), callback:quick, hotkeys:[{modifiers:["Mod","Shift"],key:"J"}]});
     this.registerEvent(this.app.workspace.on("file-menu",(menu,file) => {
       const page = this.contexts.get(file.path);
       if (!page) return;
-      menu.addItem(option => option.setTitle("引用一条速记").setIcon("quote").onClick(() => new RecordPicker(this,file).open()));
+      menu.addItem(option => option.setTitle(t("引用一条速记","Quote a capture")).setIcon("quote").onClick(() => new RecordPicker(this,file).open()));
       const mode = page.kind === "项目" ? "记进展" : "补判断";
-      menu.addItem(option => option.setTitle(mode).setIcon("pencil").onClick(() => new ContinueModal(this,mode,page).open()));
+      menu.addItem(option => option.setTitle(actionLabel(mode)).setIcon("pencil").onClick(() => new ContinueModal(this,mode,page).open()));
     }));
     const vault = this.app.vault;
     this.registerEvent(vault.on("modify", f => { if (dailyFile(f)) this.refreshDay(f).catch(report); }));
@@ -223,6 +303,27 @@ class Journal extends Plugin {
       this.changed();
     });
   }
+  renderLanguage() {
+    for (const update of this.languageUpdates) update();
+    const {workspace} = this.app;
+    const system = this.system;
+    system.menu?.hide();
+    for (const nav of system.navs.values()) nav.root.remove();
+    system.navs.clear();
+    if (Platform.isDesktopApp) system.mountNavigation();
+    this.folderBrowser?.renderLanguage();
+    for (const panel of this.formatToolbar?.panels || []) panel.buildButtons();
+    this.privacy?.sync();
+    for (const type of [CHECKIN_REPORT,CHECKIN_SIDE,HISTORY_VIEW,FLOAT_VIEW,SPACE_VIEW]) {
+      for (const leaf of workspace.getLeavesOfType(type)) {
+        if (leaf.isDeferred) continue;
+        const view = leaf.view;
+        if (type === CHECKIN_REPORT) view.refresh();
+        else view.renderLanguage?.();
+        leaf.updateHeader?.();
+      }
+    }
+  }
   onunload() {
     this.live = false;
     clearTimeout(this.timer);
@@ -238,7 +339,7 @@ class Journal extends Plugin {
     };
     try {
       if (!shortcuts || shortcuts.isRegistered(GLOBAL_KEY) || !shortcuts.register(GLOBAL_KEY, open)) {
-        new Notice("全局快捷键注册失败，请从"+this.system.reportTitle+"菜单打开速记小窗。");
+        new Notice(t("全局快捷键注册失败，请从","Could not register the global shortcut. Open the floating window from the ")+this.system.reportTitle+t("菜单打开速记小窗。"," menu."));
         return;
       }
       this.globalEnabled = true;
@@ -250,7 +351,7 @@ class Journal extends Plugin {
       this.register(release);
       this.registerDomEvent(window, "unload", release);
     } catch {
-      new Notice("全局快捷键暂不可用，仍可从"+this.system.reportTitle+"菜单打开小窗。");
+      new Notice(t("全局快捷键暂不可用，仍可从","Global shortcut unavailable. You can open the floating window from the ")+this.system.reportTitle+t("菜单打开小窗。"," menu."));
     }
   }
   async openFloat() {
@@ -332,7 +433,8 @@ class Journal extends Plugin {
   rememberNote(file) {
     if (hiddenPath(this.app,file.path)) return;
     const previous = this.knownNotes.get(file.path);
-    const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.["速记来源"];
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    const id = fm?.["速记来源"] ?? fm?.captureSource;
     if (id === previous) return;
     if (previous && this.links.get(previous) === file) this.links.delete(previous);
     this.knownNotes.delete(file.path);
@@ -356,7 +458,8 @@ class Journal extends Plugin {
     const text = typeof data === "string" ? data : await this.app.vault.cachedRead(file);
     if (!this.live || this.contextReads.get(file) !== revision || this.app.vault.getAbstractFileByPath(path) !== file) return;
     const latest = latestEntry(text,kind === "问题" ? "判断记录" : "进展与决定");
-    this.contexts.set(path,{file,kind,text,latest,next:String(cache?.frontmatter?.下一步 || "")});
+    const fm = cache?.frontmatter || {};
+    this.contexts.set(path,{file,kind,text,latest,next:String(fm[nextField(fm)] || "")});
     this.changed();
   }
   async ensureAnchor(original) {
@@ -364,29 +467,31 @@ class Journal extends Plugin {
     if (!original.id) return this.update(original,{});
     const content = await this.app.vault.read(original.file);
     const current = records(content,original.file).find(item => item.id === original.id);
-    if (!current) throw Error("原话已移动或删除，请重新选择记录");
+    if (!current) throw Error(t("原话已移动或删除，请重新选择记录","The original capture moved or was deleted. Select it again."));
     return current;
   }
   originLink(item, sourcePath) {
-    return this.app.fileManager.generateMarkdownLink(item.file,sourcePath,"#^" + item.id,item.day + (item.time ? " " + item.time : "") + " 原话");
+    return this.app.fileManager.generateMarkdownLink(item.file,sourcePath,"#^" + item.id,item.day + (item.time ? " " + item.time : "") + t(" 原话"," original"));
   }
   async revisit(original, text) {
     const item = await this.serialize(() => this.ensureAnchor(original));
-    const today = JOURNALS + "/" + moment().format(dayFormat) + ".md";
-    await this.capture(text.trim() + "\n回看 " + this.originLink(item,today));
+    const date = moment().format(dayFormat);
+    const today = journalDirectory(this.app.vault,date) + "/" + date + ".md";
+    await this.capture(text.trim() + t("\n回看 ","\nRevisit ") + this.originLink(item,today));
   }
   addSource(original, target, title, reason, folder) {
     return this.serialize(async () => {
       const vault = this.app.vault;
       const item = original ? await this.ensureAnchor(original) : null;
-      if (!target && !title.trim()) throw Error("请写下要继续想的问题");
+      if (!target && !title.trim()) throw Error(t("请写下要继续想的问题","Enter a question to explore."));
       const path = target?.path || folder.prefix() + safeTitle(title) + ".md";
       checkAccess(this.app,path);
-      if (!target && vault.getAbstractFileByPath(path)) throw Error("已有同名问题，请选中已有页面");
+      if (!target && vault.getAbstractFileByPath(path)) throw Error(t("已有同名问题，请选中已有页面","A question with this name already exists. Select its page."));
       const date = moment().format(dayFormat);
       const use = item ? "- " + date + (reason.trim() ? " · " + reason.trim().replace(/\n/g,"\n  ") : "") + "\n  !" + this.originLink(item,path) : "";
       if (!target) {
-        const content = "---\n类型: 问题\n创建: " + date + "\n---\n\n## 判断记录\n\n## 引用与依据\n\n" + use + (use ? "\n" : "");
+        const content = t("---\n类型: 问题\n创建: ","---\ntype: question\ncreated: ") + date +
+          t("\n---\n\n## 判断记录\n\n## 引用与依据\n\n","\n---\n\n## Insights\n\n## References\n\n") + use + (use ? "\n" : "");
         target = await vault.create(path,content);
         folder.remember(target);
       } else if (use) {
@@ -424,7 +529,7 @@ class Journal extends Plugin {
         const line = link.position.start.line;
         while (i < entries.length && entries[i].end <= line) i++;
         const entry = entries[i];
-        if (entry && entry.start <= line) add(file,[link],{label:entry.day + " 的补记",anchor:entry.id ? "#^" + entry.id : ""});
+        if (entry && entry.start <= line) add(file,[link],{label:entry.day + t(" 的补记"," follow-up"),anchor:entry.id ? "#^" + entry.id : ""});
       }
     }
     return uses;
@@ -436,14 +541,17 @@ class Journal extends Plugin {
   }
   async dayFile(date) {
     const vault = this.app.vault;
-    const path = JOURNALS + "/" + date + ".md";
+    const directory = journalDirectory(vault,date);
+    const path = directory + "/" + date + ".md";
     checkAccess(this.app,path);
     let file = vault.getAbstractFileByPath(path);
     if (file instanceof TFile) return file;
-    if (!vault.getAbstractFileByPath(JOURNALS)) await vault.createFolder(JOURNALS);
-    const template = vault.getAbstractFileByPath("模板/日记模板.md");
+    if (!vault.getAbstractFileByPath(directory)) await vault.createFolder(directory);
+    const templates = ["模板/日记模板.md","Templates/Journal template.md"];
+    if (uiEnglish) templates.reverse();
+    const template = templates.map(p => vault.getAbstractFileByPath(p)).find(f => f instanceof TFile);
     if (template) checkAccess(this.app,template.path);
-    const content = template instanceof TFile ? (await vault.read(template)).replace(/\{\{(?:date|title)\}\}/g, date) : "[[首页]]\n";
+    const content = template instanceof TFile ? (await vault.read(template)).replace(/\{\{(?:date|title)\}\}/g, date) : t("[[首页]]\n","[[Home]]\n");
     try { return await vault.create(path, content); }
     catch (e) {
       file = vault.getAbstractFileByPath(path);
@@ -470,7 +578,7 @@ class Journal extends Plugin {
     return links;
   }
   capture(text, files = []) {
-    if (!text.trim() && !files.length) return Promise.reject(Error("请先写一句话或添加附件"));
+    if (!text.trim() && !files.length) return Promise.reject(Error(t("请先写一句话或添加附件","Write something or add an attachment first.")));
     const now = moment();
     return this.serialize(async () => {
       const file = await this.dayFile(now.format(dayFormat));
@@ -486,8 +594,8 @@ class Journal extends Plugin {
     let updated;
     await this.app.vault.process(original.file, source => {
       const item = records(source, original.file).find(r => r.key === original.key);
-      if (!item) throw Error("这条记录已变动，请回到时间线再试");
-      if ("text" in change && item.text !== original.text) throw Error("原文已更新，请重新打开后再编辑");
+      if (!item) throw Error(t("这条记录已变动，请回到时间线再试","This capture changed. Return to the timeline and try again."));
+      if ("text" in change && item.text !== original.text) throw Error(t("原文已更新，请重新打开后再编辑","The original text changed. Reopen it before editing."));
       updated = {...item, ...change, id:item.id || stamp()};
       updated.key = updated.id;
       const lines = source.split(/\r?\n/);
@@ -505,14 +613,15 @@ class Journal extends Plugin {
     return this.serialize(async () => {
       checkAccess(this.app,original.file.path);
       const item = original.id ? records(await this.app.vault.read(original.file), original.file).find(r => r.key === original.key) : await this.update(original, {});
-      if (!item) throw Error("原记录已变动，请刷新后重试");
+      if (!item) throw Error(t("原记录已变动，请刷新后重试","The original capture changed. Refresh and try again."));
       if (this.links.has(item.id)) return this.links.get(item.id);
       const name = folder.prefix() + safeTitle(title);
       let path = name + ".md";
       let index = 1;
       while (this.app.vault.getAbstractFileByPath(path)) path = name + " " + (++index) + ".md";
       const origin = this.app.fileManager.generateMarkdownLink(item.file, path, "#^" + item.id, item.day + (item.time ? " " + item.time : ""));
-      const content = "---\n创建: " + moment().format(dayFormat) + "\n速记来源: " + JSON.stringify(item.id) + "\n---\n\n" + item.text + "\n\n来自 " + origin + "\n";
+      const content = t("---\n创建: ","---\ncreated: ") + moment().format(dayFormat) +
+        t("\n速记来源: ","\ncaptureSource: ") + JSON.stringify(item.id) + "\n---\n\n" + item.text + t("\n\n来自 ","\n\nFrom ") + origin + "\n";
       const file = await this.app.vault.create(path, content);
       folder.remember(file);
       this.links.set(item.id, file);
@@ -533,13 +642,13 @@ function composer(plugin, el, onSaved, location) {
   }
   const draft = plugin.drafts.get(key);
   const box = el.createDiv({cls:"sj-composer"});
-  const area = box.createEl("textarea", {attr:{"aria-label":"速记正文",placeholder:"写下此刻的想法，或粘贴一张截图…",rows:"3"}});
+  const area = box.createEl("textarea", {attr:{"aria-label":t("速记正文","Capture text"),placeholder:t("写下此刻的想法，或粘贴一张截图…","Write a thought or paste a screenshot…"),rows:"3"}});
   const tray = box.createDiv({cls:"sj-attachments"});
   const foot = box.createDiv({cls:"sj-composefoot"});
-  const picker = box.createEl("input",{type:"file",attr:{multiple:"",hidden:"","aria-label":"选择附件"}});
-  const attach = button(foot,"附件",() => picker.click(),{icon:"paperclip"});
-  const hint = foot.createSpan({cls:"sj-hint",text:"Enter 记录 · Shift + Enter 换行"});
-  const save = button(foot,"记下",submit,{cls:"sj-primary", icon:"arrow-up"});
+  const picker = box.createEl("input",{type:"file",attr:{multiple:"",hidden:"","aria-label":t("选择附件","Choose attachments")}});
+  const attach = button(foot,t("附件","Attach"),() => picker.click(),{icon:"paperclip"});
+  const hint = foot.createSpan({cls:"sj-hint",text:t("Enter 记录 · Shift + Enter 换行","Enter to save · Shift + Enter for a new line")});
+  const save = button(foot,t("记下","Save"),submit,{cls:"sj-primary", icon:"arrow-up"});
 
   function notify() {
     for (const render of draft.listeners) render();
@@ -549,14 +658,14 @@ function composer(plugin, el, onSaved, location) {
     area.readOnly = draft.saving;
     attach.disabled = draft.saving;
     save.disabled = draft.saving;
-    hint.setText(draft.saving ? "正在保存…" : "Enter 记录 · Shift + Enter 换行");
+    hint.setText(draft.saving ? t("正在保存…","Saving…") : t("Enter 记录 · Shift + Enter 换行","Enter to save · Shift + Enter for a new line"));
     tray.empty();
     for (const part of draft.files) {
       const chip = tray.createDiv({cls:"sj-attachment",attr:{title:part.file.name}});
       if (part.preview) chip.createEl("img",{attr:{src:part.preview,alt:part.file.name}});
       else setIcon(chip.createSpan({cls:"sj-icon"}),"file");
       chip.createSpan({cls:"sj-filename",text:part.file.name});
-      const remove = button(chip,"移除 " + part.file.name,() => {
+      const remove = button(chip,t("移除 ","Remove ") + part.file.name,() => {
         if (draft.saving) return;
         draft.files = draft.files.filter(f => f !== part);
         if (part.preview) URL.revokeObjectURL(part.preview);
@@ -635,9 +744,9 @@ function composer(plugin, el, onSaved, location) {
 class QuickCapture extends Modal {
   constructor(plugin) { super(plugin.app); this.plugin = plugin; }
   onOpen() {
-    this.setTitle("记一条");
+    this.setTitle(t("记一条","Quick capture"));
     this.contentEl.addClass("sj-root");
-    this.editor = composer(this.plugin, this.contentEl, () => { new Notice("已记入今日日记"); this.close(); }, "quick");
+    this.editor = composer(this.plugin, this.contentEl, () => { new Notice(t("已记入今日日记","Saved to today’s journal")); this.close(); }, "quick");
     this.editor.area.focus();
   }
   onClose() {
@@ -652,14 +761,24 @@ class FloatingCapture extends ItemView {
     this.plugin = plugin;
   }
   getViewType() { return FLOAT_VIEW; }
-  getDisplayText() { return "速记小窗"; }
+  getDisplayText() { return t("速记小窗","Floating quick capture"); }
   getIcon() { return "square-pen"; }
   async onOpen() {
+    this.renderLanguage();
+    const child = this.contentEl.ownerDocument.defaultView;
+    if (child !== window) {
+      try { this.bindWindow(electronRemote(child)?.getCurrentWindow()); }
+      catch { /* The desktop bridge can become available after the view has opened. */ }
+    }
+    this.editor.area.focus();
+  }
+  renderLanguage() {
+    this.editor?.dispose();
     this.contentEl.empty();
     const root = this.contentEl.createDiv({cls:"sj-root sj-float"});
     const header = root.createDiv({cls:"sj-float-head"});
-    this.status = header.createSpan({text:"随手记"});
-    this.pin = button(header,"置顶",() => {
+    this.status = header.createSpan({text:t("随手记","Quick capture")});
+    this.pin = button(header,t("置顶","Pin"),() => {
       const win = this.nativeWindow;
       if (!win || win.isDestroyed()) return;
       win.setAlwaysOnTop(!win.isAlwaysOnTop());
@@ -667,7 +786,7 @@ class FloatingCapture extends ItemView {
     },{icon:"pin"});
     this.pin.hidden = true;
     this.editor = composer(this.plugin, root, () => {
-      this.status.setText("已记入今日日记 · " + moment().format("HH:mm"));
+      this.status.setText(t("已记入今日日记 · ","Saved to today’s journal · ") + moment().format("HH:mm"));
       this.editor.area.focus();
     }, "quick");
     root.onkeydown = e => {
@@ -677,12 +796,10 @@ class FloatingCapture extends ItemView {
         this.leaf.detach();
       }
     };
-    const child = root.ownerDocument.defaultView;
-    if (child !== window) {
-      try { this.bindWindow(electronRemote(child)?.getCurrentWindow()); }
-      catch { /* The desktop bridge can become available after the view has opened. */ }
+    if (this.nativeWindow && !this.nativeWindow.isDestroyed()) {
+      this.pin.hidden = false;
+      this.updatePin();
     }
-    this.editor.area.focus();
   }
   bindWindow(win) {
     if (!win || win.isDestroyed() || win.id === this.plugin.remote?.getCurrentWindow()?.id) return;
@@ -695,8 +812,9 @@ class FloatingCapture extends ItemView {
   updatePin() {
     const pinned = this.nativeWindow.isAlwaysOnTop();
     this.pin.setAttr("aria-pressed",String(pinned));
-    this.pin.title = pinned ? "取消置顶" : "置顶";
-    this.pin.lastElementChild.setText(pinned ? "已置顶" : "置顶");
+    this.pin.title = pinned ? t("取消置顶","Unpin") : t("置顶","Pin");
+    this.pin.setAttr("aria-label",this.pin.title);
+    this.pin.lastElementChild.setText(pinned ? t("已置顶","Pinned") : t("置顶","Pin"));
   }
   activate() {
     const win = this.nativeWindow;
@@ -719,14 +837,14 @@ class FloatingCapture extends ItemView {
 class NoteTitle extends Modal {
   constructor(plugin, item) { super(plugin.app); this.plugin = plugin; this.item = item; }
   onOpen() {
-    this.setTitle("转成独立笔记");
+    this.setTitle(t("转成独立笔记","Turn into a note"));
     this.contentEl.addClass("sj-root");
     const form = this.contentEl.createEl("form",{cls:"sj-note-form"});
-    const input = form.createEl("input",{type:"text",attr:{"aria-label":"笔记标题",placeholder:"笔记标题",required:"true",maxlength:"80"}});
+    const input = form.createEl("input",{type:"text",attr:{"aria-label":t("笔记标题","Note title"),placeholder:t("笔记标题","Note title"),required:"true",maxlength:"80"}});
     input.value = safeTitle(this.item.text.split("\n")[0].replace(/[[\]*_]/g,"")).slice(0,36);
     const folder = destinationFolder(form,this.app,"note",NOTES);
-    form.createEl("p",{cls:"sj-hint",text:"保留指向原始速记的链接。"});
-    const save = form.createEl("button",{text:"创建笔记",cls:"sj-primary",attr:{type:"submit"}});
+    form.createEl("p",{cls:"sj-hint",text:t("保留指向原始速记的链接。","The note will link back to the original capture.")});
+    const save = form.createEl("button",{text:t("创建笔记","Create note"),cls:"sj-primary",attr:{type:"submit"}});
     form.onsubmit = async e => {
       e.preventDefault();
       if (!input.value.trim() || save.disabled) return;
@@ -745,16 +863,16 @@ class NoteTitle extends Modal {
 class EditRecord extends Modal {
   constructor(plugin, item) { super(plugin.app); this.plugin = plugin; this.item = item; }
   onOpen() {
-    this.setTitle("编辑速记");
+    this.setTitle(t("编辑速记","Edit capture"));
     this.contentEl.addClass("sj-root");
     const box = this.contentEl.createDiv({cls:"sj-composer"});
-    const area = box.createEl("textarea",{attr:{"aria-label":"编辑速记正文",rows:"5"}});
+    const area = box.createEl("textarea",{attr:{"aria-label":t("编辑速记正文","Edit capture text"),rows:"5"}});
     area.value = this.item.text;
     const foot = box.createDiv({cls:"sj-composefoot"});
     foot.createSpan({text:this.item.day + " " + this.item.time,cls:"sj-hint"});
-    button(foot,"保存",async () => {
+    button(foot,t("保存","Save"),async () => {
       const text = area.value.trim();
-      if (!text) throw Error("请保留要记录的正文");
+      if (!text) throw Error(t("请保留要记录的正文","Enter some text to save this capture."));
       await this.plugin.serialize(() => this.plugin.update(this.item,{text}));
       this.close();
     },{cls:"sj-primary"});
@@ -768,7 +886,7 @@ class RecordPicker extends FuzzySuggestModal {
     super(plugin.app);
     this.plugin = plugin;
     this.file = file;
-    this.setPlaceholder("用日期或原话查找速记");
+    this.setPlaceholder(t("用日期或原话查找速记","Find a capture by date or text"));
   }
   getItems() {
     return [...this.plugin.pages.values()].flat().sort((a,b) => b.day.localeCompare(a.day) || b.start - a.start);
@@ -785,38 +903,38 @@ class SourceModal extends Modal {
     this.destination = destination;
   }
   onOpen() {
-    this.setTitle(this.item ? "把这句原话用在哪里？" : "新建问题页");
+    this.setTitle(this.item ? t("把这句原话用在哪里？","Where should this quote go?") : t("新建问题页","New question"));
     const form = this.contentEl.createEl("form",{cls:"sj-root sj-dialog"});
     let select;
     if (this.item) {
       form.createEl("blockquote",{text:plainExcerpt(this.item.text)});
-      const label = form.createEl("label",{text:"引用到"});
+      const label = form.createEl("label",{text:t("引用到","Quote in")});
       select = label.createEl("select");
-      select.createEl("option",{text:"新建问题页",attr:{value:""}});
+      select.createEl("option",{text:t("新建问题页","New question"),attr:{value:""}});
       for (const kind of ["问题","项目"]) {
-        const group = select.createEl("optgroup",{attr:{label:kind}});
+        const group = select.createEl("optgroup",{attr:{label:kindLabel(kind)}});
         const pages = [...this.plugin.contexts.values()].filter(p => p.kind === kind);
         pages.sort((a,b) => b.file.stat.mtime - a.file.stat.mtime);
         for (const {file} of pages) group.createEl("option",{text:file.basename,attr:{value:file.path}});
       }
     }
-    const label = form.createEl("label",{text:"问题"});
-    const name = label.createEl("input",{type:"text",attr:{placeholder:"你想继续弄明白什么？",required:"",maxlength:"80"}});
+    const label = form.createEl("label",{text:t("问题","Question")});
+    const name = label.createEl("input",{type:"text",attr:{placeholder:t("你想继续弄明白什么？","What would you like to explore?"),required:"",maxlength:"80"}});
     const folder = destinationFolder(form,this.app,"question",QUESTIONS);
     if (select) select.onchange = () => {
       label.hidden = folder.label.hidden = Boolean(select.value);
       name.required = !select.value;
     };
     let reason;
-    if (this.item) reason = form.createEl("label",{text:"为什么引用它（可选）"}).createEl("textarea",{attr:{rows:"2",placeholder:"它支持了哪个想法，或留下了什么疑问？"}});
-    const save = form.createEl("button",{text:this.item ? "保存引用" : "创建问题页",cls:"sj-primary",attr:{type:"submit"}});
+    if (this.item) reason = form.createEl("label",{text:t("为什么引用它（可选）","Why quote this? (optional)")}).createEl("textarea",{attr:{rows:"2",placeholder:t("它支持了哪个想法，或留下了什么疑问？","What idea does it support? What question does it raise?")}});
+    const save = form.createEl("button",{text:this.item ? t("保存引用","Save quote") : t("创建问题页","Create question"),cls:"sj-primary",attr:{type:"submit"}});
     form.onsubmit = async e => {
       e.preventDefault();
       if (save.disabled) return;
       save.disabled = true;
       try {
         const target = select?.value ? this.plugin.app.vault.getAbstractFileByPath(select.value) : null;
-        if (select?.value && !(target instanceof TFile)) throw Error("所选页面已移动，请重新选择");
+        if (select?.value && !(target instanceof TFile)) throw Error(t("所选页面已移动，请重新选择","The selected page moved. Select it again."));
         const file = await this.plugin.addSource(this.item,target,name.value,reason?.value || "",folder);
         this.close();
         await this.app.workspace.getLeaf("tab").openFile(file);
@@ -842,12 +960,12 @@ class ContinueModal extends Modal {
     const {mode,subject} = this;
     const next = mode === "更新下一步";
     const revisit = mode === "今天再想";
-    this.setTitle(mode);
+    this.setTitle(actionLabel(mode));
     const form = this.contentEl.createEl("form",{cls:"sj-root sj-dialog"});
     form.createEl("p",{text:revisit ? subject.day + " · " + plainExcerpt(subject.text) : subject.file.basename});
-    const field = form.createEl("textarea",{attr:{rows:"4",required:"","aria-label":mode,placeholder:next ? "下次回来时，从哪件具体的事开始？" : "写下这次的新想法或进展…"}});
+    const field = form.createEl("textarea",{attr:{rows:"4",required:"","aria-label":actionLabel(mode),placeholder:next ? t("下次回来时，从哪件具体的事开始？","What specific step will you start with next time?") : t("写下这次的新想法或进展…","Add an insight or a progress update…")}});
     if (next) field.value = subject.next;
-    const save = form.createEl("button",{text:revisit ? "写入今日日记" : "保存",cls:"sj-primary",attr:{type:"submit"}});
+    const save = form.createEl("button",{text:revisit ? t("写入今日日记","Save to today’s journal") : t("保存","Save"),cls:"sj-primary",attr:{type:"submit"}});
     form.onsubmit = async e => {
       e.preventDefault();
       const text = field.value.trim();
@@ -857,8 +975,9 @@ class ContinueModal extends Modal {
         if (revisit) await this.plugin.revisit(subject,text);
         else if (next) {
           await this.app.fileManager.processFrontMatter(subject.file, fm => {
-            if (String(fm.下一步 || "") !== subject.next) throw Error("下一步已更新，请重新打开");
-            fm.下一步 = text;
+            const key = nextField(fm);
+            if (String(fm[key] || "") !== subject.next) throw Error(t("下一步已更新，请重新打开","The next step changed. Reopen the page."));
+            fm[key] = text;
           });
         } else {
           const section = subject.kind === "问题" ? "判断记录" : "进展与决定";
@@ -867,7 +986,7 @@ class ContinueModal extends Modal {
           await this.app.vault.process(subject.file,source => appendSection(source,section,line));
           await this.plugin.readContext(subject.file);
         }
-        new Notice(revisit ? "今天的补记已保存，可从原话回看" : "已保存",1800);
+        new Notice(revisit ? t("今天的补记已保存，可从原话回看","Follow-up saved. You can find it from the original capture.") : t("已保存","Saved"),1800);
         this.close();
       } catch(err) { report(err); save.disabled = false; }
     };
@@ -881,10 +1000,18 @@ const CHECKIN_SIDE = "roadmap-journal-actions";
 const HISTORY_VIEW = "roadmap-journal-history";
 const REPORT_SECTION_KEY = "roadmap-journal:report-section";
 const REPORT_SECTIONS = [
-  ["project","项目","folder-kanban"],
-  ["note","笔记","notebook-text"],
-  ["checkin","打卡","calendar-check"]
+  ["project","项目","folder-kanban","Projects","Project report"],
+  ["note","笔记","notebook-text","Notes","Note report"],
+  ["checkin","打卡","calendar-check","Check-ins","Check-in report"]
 ];
+function reportSectionLabel(key) {
+  const section = REPORT_SECTIONS.find(([id]) => id === key);
+  return section ? t(section[1],section[3]) : "";
+}
+function reportMenuLabel(key) {
+  const section = REPORT_SECTIONS.find(([id]) => id === key);
+  return t(section[1]+"报表",section[4]);
+}
 const CHECKIN_WEEK = [1,2,3,4,5,6,7];
 const checkinToday = () => moment().format(dayFormat);
 const checkinPlanEnd = today => moment(today,dayFormat).endOf("month").format(dayFormat);
@@ -917,17 +1044,20 @@ function checkinPeriod(goal,date) {
 function validateCheckins(goals) {
   const ids = new Set();
   const weekdays = days => Array.isArray(days) && days.every(n => CHECKIN_WEEK.includes(n));
-  if (!Array.isArray(goals)) throw Error("打卡数据格式有误");
+  if (!Array.isArray(goals)) throw Error(t("打卡数据格式有误","Invalid check-in data."));
   for (const g of goals) {
     if (!g || typeof g.id !== "string" || !g.id || ids.has(g.id) || !validCheckinDate(g.start) ||
         typeof g.name !== "string" || !g.name.trim() || /[\r\n]/.test(g.name) ||
         typeof g.archived !== "boolean" || !weekdays(g.weekdays) || !g.weekdays.length ||
-        !Array.isArray(g.checks) || !g.checks.every(d => validCheckinDate(d) && d >= g.start) ||
+        (g.dayOverrides !== undefined && (!g.dayOverrides || typeof g.dayOverrides !== "object" ||
+          Array.isArray(g.dayOverrides) || !Object.entries(g.dayOverrides).every(([d,v]) => validCheckinDate(d) && typeof v === "boolean"))) ||
+        !Array.isArray(g.checks) || !g.checks.every(d => validCheckinDate(d) && g.dayOverrides?.[d] !== false &&
+          (d >= g.start || g.dayOverrides?.[d] === true)) ||
         !Array.isArray(g.periods) || g.periods[0]?.from !== g.start ||
         (g.cycle!=null && !validCheckinCycle(g.cycle,g.start,g.periods.at(-1)?.from)) ||
         !g.periods.every((p,i) => p && validCheckinDate(p.from) && weekdays(p.days) &&
           (p.cycle==null || validCheckinCycle(p.cycle,g.start,p.from)) &&
-          (!i || p.from > g.periods[i-1].from))) throw Error("打卡目标或记录格式有误");
+          (!i || p.from > g.periods[i-1].from))) throw Error(t("打卡目标或记录格式有误","Invalid goal or check-in record."));
     ids.add(g.id);
   }
 }
@@ -936,11 +1066,59 @@ function validateCheckins(goals) {
 // from the current schedule. A completed day survives an edit or archive that day.
 function checkinDue(goal,date,weekday,checked) {
   const period = checkinPeriod(goal,date);
+  // Archive periods pause even manually added days but retain completed history.
+  if (period && !period.cycle && !period.days.length) return checked ?? goal.checks.includes(date);
+  // One-off changes never shift the weekly schedule or the cycle anchor.
+  const override = goal.dayOverrides?.[date];
+  if (override !== undefined) return override;
   if (!period) return false;
   const scheduled = period.cycle
     ? cycleOffset(period.cycle,date)<period.cycle.active
     : period.days.includes(weekday || new Date(date).getUTCDay() || 7);
   return scheduled || (checked ?? goal.checks.includes(date));
+}
+
+function setCheckinDay(goal,date,due) {
+  // Discard redundant overrides, including when dragging a sticker back home.
+  delete goal.dayOverrides?.[date];
+  if (checkinDue(goal,date,undefined,false) !== due) (goal.dayOverrides ??= {})[date] = due;
+  if (goal.dayOverrides && !Object.keys(goal.dayOverrides).length) delete goal.dayOverrides;
+  delete goal.magnetSpots?.[date];
+  if (goal.magnetSpots && !Object.keys(goal.magnetSpots).length) delete goal.magnetSpots;
+}
+
+function checkinMoveError(goal,from,to,today) {
+  if (!validCheckinDate(to) || to > checkinPlanEnd(today)) return t("请选择本月底或之前的日期。","Choose a date no later than the end of this month.");
+  if (from === to) return t("请选择另一天。","Choose a different date.");
+  if (goal.checks.includes(to)) return t("这一天已经打过卡了。","You’ve already checked in for this day.");
+  const done = goal.checks.includes(from);
+  if (done && to > today) return t("已完成的打卡只能移到今天或过去的日期。","You can only move a completed check-in to today or an earlier date.");
+  if (checkinDue(goal,to) && !done) return t("这一天已有同一目标的计划，不能重复安排。","This goal is already scheduled for that day.");
+  const period = checkinPeriod(goal,to);
+  if (period && !period.cycle && !period.days.length) return t("目标在这一天已归档，请选择其他日期。","This goal was archived on that day. Choose a different date.");
+  return "";
+}
+
+function editCheckinDay(goal,from,to) {
+  if (!validCheckinDate(from) || !checkinDue(goal,from)) throw Error(t("这一天已没有该目标的计划。","This goal is no longer scheduled for that day."));
+  if (to !== undefined) {
+    const error = checkinMoveError(goal,from,to,checkinToday());
+    if (error) throw Error(error);
+  }
+  const done = goal.checks.includes(from);
+  goal.checks = goal.checks.filter(d => d !== from);
+  // Dropping a completion on another scheduled day transfers just the check.
+  // Keep both planned stickers so the original day can still be checked off.
+  const transfer = to !== undefined && checkinDue(goal,to);
+  if (!transfer) {
+    setCheckinDay(goal,from,false);
+    if (to !== undefined) setCheckinDay(goal,to,true);
+  }
+  if (done && to !== undefined) {
+    goal.checks.push(to);
+    goal.checks.sort();
+  }
+  return transfer;
 }
 
 function checkinStats(goals,start,end) {
@@ -978,10 +1156,10 @@ function checkinSummary(source,date,goals) {
   const planned = goals.filter(g => checkinDue(g,date));
   const names = planned.filter(g => g.checks.includes(date)).map(g => g.name.replace(/[\\[\]*_~<>\x60#|]/g,"\\$&"));
   const marker = " ^sj-checkin-" + date;
-  const line = "- 打卡 " + names.length + " / " + planned.length + (names.length ? " · " + names.join("、") : "") + marker;
-  const previous = source.split(/\r?\n/).find(s => s.startsWith("- 打卡 ") && s.endsWith(marker));
+  const line = t("- 打卡 ","- Check-ins ") + names.length + " / " + planned.length + (names.length ? " · " + names.join(t("、",", ")) : "") + marker;
+  const previous = source.split(/\r?\n/).find(s => /^- (?:打卡|Check-ins) /.test(s) && s.endsWith(marker));
   if (previous) return source.replace(previous,() => line);
-  return appendSection(source,"打卡记录",line);
+  return appendSection(source,t("打卡记录","Check-ins"),line);
 }
 
 function setSchedule(goal,from,days,cycle) {
@@ -1042,7 +1220,7 @@ class InsightIndex {
     const directory = path.substring(0,path.lastIndexOf("/"));
     const folder = directory.split("/",1)[0];
     if (InsightIndex.isAttachment(path,attachments)) return;
-    if (kind === "project" && (path === "首页.md" || folder === "模板")) return;
+    if (kind === "project" && (path === "首页.md" || path === "Home.md" || folder === "模板" || folder === "Templates")) return;
     const cache = this.app.metadataCache.getFileCache(file);
     const fm = Object.create(null);
     for (const [key,value] of Object.entries(cache?.frontmatter || {}))
@@ -1051,10 +1229,10 @@ class InsightIndex {
     const type = text(fm.类型) || text(fm.type);
     const archive = path.startsWith("04 归档/");
     const project = (path.startsWith(PROJECTS+"/") && !/^(问题|question)$/i.test(type)) || /^(项目|project)$/i.test(type) ||
-      (archive && (/^04 归档\/(01 项目|项目|projects?)\//i.test(path) || "下一步" in fm ||
-        cache?.headings?.some(h => h.heading === "怎样算完成")));
+      (archive && (/^04 归档\/(01 项目|项目|projects?)\//i.test(path) || "下一步" in fm || "next" in fm || "nextaction" in fm ||
+        cache?.headings?.some(h => /^(怎样算完成|definition of done)$/i.test(h.heading))));
     if (kind === "project" && !project) return;
-    const journal = path.startsWith(JOURNALS+"/");
+    const journal = path.startsWith(JOURNALS+"/") || path.startsWith("Journal/");
     const dateOf = keys => {
       for (const key of keys) {
         const raw = fm[key];
@@ -1071,7 +1249,9 @@ class InsightIndex {
     const done = completed || fm.完成 === true || fm.completed === true || fm.done === true;
     return {file,path,title:basename,created,completed,folder,directory,
       status:this.status(text(fm.状态)||text(fm.status),done ? "已完成" : archive ? "已归档" : project ? "进行中" : ""),
-      type:/^project$/i.test(type) ? "项目" : type || folder,
+      type:/^(项目|project)$/i.test(type) ? t("项目","Project") :
+        /^(问题|question)$/i.test(type) ? t("问题","Question") :
+        /^(笔记|note)$/i.test(type) ? t("笔记","Note") : type || folder,
       next:text(fm.下一步)||text(fm.next)||text(fm.nextaction)};
   }
 
@@ -1145,14 +1325,14 @@ function followDestinationRename(app,from,to) {
 function destinationFolder(form,app,kind,legacy) {
   const {vault} = app;
   const key = destinationKey(kind);
-  const label = form.createEl("label",{cls:"sj-destination",text:"保存到"});
-  const select = label.createEl("select",{attr:{"aria-label":"保存到文件夹"}});
+  const label = form.createEl("label",{cls:"sj-destination",text:t("保存到","Save to")});
+  const select = label.createEl("select",{attr:{"aria-label":t("保存到文件夹","Destination folder")}});
   const attachments = InsightIndex.attachmentFolder(vault);
   const folders = new Map([["",null]]);
-  select.createEl("option",{text:"根目录",attr:{value:""}});
+  select.createEl("option",{text:t("根目录","Vault root"),attr:{value:""}});
   const available = vault.getAllFolders(false).filter(f => f.path && f.path!=="/" && !hiddenPath(app,f.path) &&
     !InsightIndex.isAttachment(f.path+"/",attachments));
-  for (const folder of available.sort((a,b)=>a.path.localeCompare(b.path,"zh-CN",{numeric:true}))) {
+  for (const folder of available.sort((a,b)=>a.path.localeCompare(b.path,t("zh-CN","en"),{numeric:true}))) {
     folders.set(folder.path,folder);
     select.createEl("option",{text:folder.path,attr:{value:folder.path}});
   }
@@ -1181,7 +1361,7 @@ function destinationFolder(form,app,kind,legacy) {
       checkAccess(app,path);
       if (path && (vault.getAbstractFileByPath(path)!==folders.get(path) ||
           InsightIndex.isAttachment(path+"/",InsightIndex.attachmentFolder(vault))))
-        throw Error("保存位置已变化，请重新选择文件夹。");
+        throw Error(t("保存位置已变化，请重新选择文件夹。","The destination changed. Choose a folder again."));
       return path ? path+"/" : "";
     },
     remember(file) { app.saveLocalStorage(key,file.path.substring(0,file.path.lastIndexOf("/"))); }
@@ -1194,7 +1374,6 @@ class JournalSystem extends Component {
     this.plugin = plugin;
     this.app = plugin.app;
     this.name = plugin.manifest?.name || "JotElm";
-    this.reportTitle = this.name+" 报表";
     this.goals = [];
     this.opening = new Map();
     this.navs = new Map();
@@ -1203,6 +1382,7 @@ class JournalSystem extends Component {
     this.today = checkinToday();
     this.selectedDate = "";
   }
+  get reportTitle() { return this.name+t(" 报表"," reports"); }
 
   onload() {
     this.live = true;
@@ -1213,15 +1393,15 @@ class JournalSystem extends Component {
     plugin.registerView(CHECKIN_REPORT,leaf => new CheckinReportView(leaf,this));
     plugin.registerView(CHECKIN_SIDE,leaf => new CheckinSideView(leaf,this));
     plugin.registerView(HISTORY_VIEW,leaf => new JournalHistory(leaf,this));
-    const command = (id,name,fn) => plugin.addCommand({id,name,callback:() => Promise.resolve().then(fn).catch(report)});
-    command("home","打开 "+this.reportTitle,() => this.report());
-    for (const [key,label] of REPORT_SECTIONS)
-      command("report-"+key,"查看"+label+"报表",() => this.report(key));
-    command("checkin","在右侧栏打卡",() => this.side("checkin"));
-    command("checkin-goals","管理打卡目标",() => this.manage());
-    command("quick-side","在右侧栏速记",() => this.side("quick"));
-    command("history","回顾速记与项目",() => this.history());
-    plugin.addRibbonIcon("chart-column",this.reportTitle,() => this.report().catch(report));
+    const command = (id,name,fn) => localizedCommand(plugin,{id,name,callback:() => Promise.resolve().then(fn).catch(report)});
+    command("home",() => t("打开 ","Open ")+this.reportTitle,() => this.report());
+    for (const [key] of REPORT_SECTIONS)
+      command("report-"+key,() => t("查看","View ")+reportMenuLabel(key).toLowerCase(),() => this.report(key));
+    command("checkin",() => t("在右侧栏打卡","Open check-ins in the sidebar"),() => this.side("checkin"));
+    command("checkin-goals",() => t("管理打卡目标","Manage goals"),() => this.manage());
+    command("quick-side",() => t("在右侧栏速记","Open quick capture in the sidebar"),() => this.side("quick"));
+    command("history",() => t("回顾速记与项目","Review captures and projects"),() => this.history());
+    localizedRibbon(plugin,"chart-column",() => this.reportTitle,() => this.report().catch(report));
     const invalidate = (file,oldPath) => {
       // A folder rename can arrive without individual rename events for its children.
       if (file.extension && file.extension.toLowerCase() !== "md" &&
@@ -1272,15 +1452,15 @@ class JournalSystem extends Component {
   async loadGoals() {
     try {
       const data = await this.plugin.loadData();
-      if (data != null && (typeof data !== "object" || Array.isArray(data))) throw Error("无法识别插件数据");
-      if (data?.checkins != null && data.checkins.version !== 1) throw Error("无法识别打卡数据版本");
+      if (data != null && (typeof data !== "object" || Array.isArray(data))) throw Error(t("无法识别插件数据","Unrecognized plugin data."));
+      if (data?.checkins != null && data.checkins.version !== 1) throw Error(t("无法识别打卡数据版本","Unsupported check-in data version."));
       const goals = data?.checkins == null ? [] : data.checkins.goals;
       validateCheckins(goals);
       assignMagnets(goals);
       this.data = data || {};
       this.goals = goals;
     } catch (err) {
-      this.loadError = Error("打卡数据读取失败，已暂停写入以保留原文件。" + err.message);
+      this.loadError = Error(t("打卡数据读取失败，已暂停写入以保留原文件。","Couldn’t read check-in data. Saving is paused to protect the original file. ") + err.message);
       report(this.loadError);
     }
     if (this.live) this.refresh();
@@ -1290,7 +1470,7 @@ class JournalSystem extends Component {
   change(mutator) {
     const task = this.pending.then(async () => {
       if (this.loadError) throw this.loadError;
-      if (!this.live) throw Error("请重新打开"+this.name);
+      if (!this.live) throw Error(t("请重新打开","Please reopen ")+this.name);
       const goals = JSON.parse(JSON.stringify(this.goals));
       mutator(goals);
       validateCheckins(goals);
@@ -1308,7 +1488,7 @@ class JournalSystem extends Component {
     return this.change(goals => {
       const goal = goals.find(g => g.id === id);
       if (!goal || !validCheckinDate(date) || date > checkinToday() || !checkinDue(goal,date))
-        throw Error("请在今天或之前的计划日打卡。");
+        throw Error(t("请在今天或之前的计划日打卡。","Choose a scheduled day that is today or earlier."));
       const index = goal.checks.indexOf(date);
       if (index >= 0) goal.checks.splice(index,1);
       else { goal.checks.push(date); goal.checks.sort(); }
@@ -1320,11 +1500,12 @@ class JournalSystem extends Component {
     if (goal.checks.includes(date) && !checkinDue(goal,date,undefined,false)) {
       view.refresh();
       const modal = new Modal(this.app);
-      modal.setTitle("取消这次打卡？");
-      modal.contentEl.createEl("p",{text:goal.name+" 在 "+date+" 已不属于计划，取消后无法再补打。"});
+      modal.setTitle(t("取消这次打卡？","Undo this check-in?"));
+      modal.contentEl.createEl("p",{text:t(goal.name+" 在 "+date+" 已不属于计划，取消后无法再补打。",
+        "“"+goal.name+"” is no longer scheduled for "+date+". If you undo this check-in, you won’t be able to log it again.")});
       const buttons = modal.contentEl.createDiv({cls:"modal-button-container"});
-      button(buttons,"保留记录",() => modal.close());
-      button(buttons,"取消打卡",async () => {
+      button(buttons,t("保留记录","Keep check-in"),() => modal.close());
+      button(buttons,t("取消打卡","Undo check-in"),async () => {
         await this.toggle(goal.id,date);
         modal.close();
       },{cls:"mod-warning"});
@@ -1335,13 +1516,46 @@ class JournalSystem extends Component {
     catch (e) { view.refresh(); throw e; }
   }
 
+  async editOccurrence(goal,from,to) {
+    // Menus, drag gestures and undo can outlive the goal they were opened on.
+    const before = JSON.stringify(goal);
+    let after, transfer;
+    await this.change(goals => {
+      const current = goals.find(g => g.id === goal.id);
+      if (JSON.stringify(current) !== before) throw Error(t("目标或打卡记录已变动，请重新操作。","The goal or its check-ins have changed. Try again."));
+      transfer = editCheckinDay(current,from,to);
+      after = JSON.stringify(current);
+    });
+    if (!this.live) return;
+    if (to && (this.day() !== to || from.slice(0,7) !== to.slice(0,7))) this.selectDay(to);
+    const message = document.createDocumentFragment();
+    const row = document.createElement("div");
+    row.className = "sj-m-undo";
+    message.appendChild(row);
+    const change = to
+      ? t((transfer ? "打卡记录" : "贴纸")+"已移至 "+to,(transfer ? "Check-in" : "Sticker")+" moved to "+to)
+      : t("已删除 "+from+" 这一次","Deleted the occurrence on "+from);
+    row.createSpan({text:goal.name+" · "+change});
+    const undo = button(row,t("撤销","Undo"),async () => {
+      await this.change(goals => {
+        const index = goals.findIndex(g => g.id === goal.id);
+        if (JSON.stringify(goals[index]) !== after) throw Error(t("目标已有新变动，无法撤销这次操作。","The goal has changed since then. This action can no longer be undone."));
+        goals[index] = JSON.parse(before);
+      });
+      notice.hide();
+      if (this.live && to && this.day() === to) this.selectDay(from);
+    });
+    undo.addEventListener("click",event => event.stopPropagation());
+    const notice = new Notice(message,9000);
+  }
+
   placeMagnets(date,moves) {
     return this.change(goals => {
       for (const [id,x,y] of moves) {
         const goal = goals.find(g => g.id===id);
-        if (!goal || !validCheckinDate(date) || date>checkinToday() || !checkinDue(goal,date))
-          throw Error("请在目标的计划日内调整冰箱贴。");
-        if (![x,y].every(n => Number.isFinite(n) && n>=0 && n<=1)) throw Error("位置超出范围");
+        if (!goal || !validCheckinDate(date) || date>checkinPlanEnd(checkinToday()) || !checkinDue(goal,date))
+          throw Error(t("请在目标的计划日内调整冰箱贴。","Rearrange stickers on a scheduled day."));
+        if (![x,y].every(n => Number.isFinite(n) && n>=0 && n<=1)) throw Error(t("位置超出范围","Sticker position is out of bounds."));
         goal.magnetSpots = {...goal.magnetSpots,[date]:[+x.toFixed(4),+y.toFixed(4)]};
       }
     });
@@ -1350,20 +1564,20 @@ class JournalSystem extends Component {
   saveGoal(id,name,start,weekdays,magnet,cycle) {
     return this.change(goals => {
       const title = name.trim();
-      if (!title || title.length > 48 || /[\r\n]/.test(title)) throw Error("请填写 1 至 48 个字符的目标名称。");
+      if (!title || title.length > 48 || /[\r\n]/.test(title)) throw Error(t("请填写 1 至 48 个字符的目标名称。","Enter a goal name between 1 and 48 characters."));
       if (goals.some(g => g.id !== id && g.name.toLocaleLowerCase() === title.toLocaleLowerCase()))
-        throw Error("已经有同名目标，请检查已归档目标或换个名称。");
+        throw Error(t("已经有同名目标，请检查已归档目标或换个名称。","A goal with this name already exists. Check archived goals or choose another name."));
       const existing = id ? goals.find(g => g.id===id) : null;
-      if (id && (!existing || existing.archived)) throw Error("请先恢复目标再进行编辑。");
+      if (id && (!existing || existing.archived)) throw Error(t("请先恢复目标再进行编辑。","Restore this goal before editing it."));
       const today = checkinToday();
-      if (!existing && (!validCheckinDate(start) || start>today)) throw Error("首次打卡日请选今天或过去的日期。");
+      if (!existing && (!validCheckinDate(start) || start>today)) throw Error(t("首次打卡日请选今天或过去的日期。","Choose today or an earlier date for the first check-in."));
       const rule = cycle===undefined ? existing?.cycle : cycle;
       if (rule!=null && !validCheckinCycle(rule,existing?.start || start,existing ? today : start))
-        throw Error("请填写有效的周期起点，打卡和休息天数都应为正整数。");
+        throw Error(t("请填写有效的周期起点，打卡和休息天数都应为正整数。","Choose a valid start date and enter whole numbers greater than zero for active and rest days."));
       const days = rule ? existing?.weekdays || CHECKIN_WEEK : CHECKIN_WEEK.filter(d => weekdays.includes(d));
-      if (!days.length) throw Error("请至少选择一个打卡日。");
+      if (!days.length) throw Error(t("请至少选择一个打卡日。","Select at least one check-in day."));
       const used = new Set(goals.filter(g => g.id!==id).map(g => g.magnet));
-      if (magnet && (used.has(magnet) || !magnetInfo(magnet))) throw Error("这枚冰箱贴已占用，请换一枚。");
+      if (magnet && (used.has(magnet) || !magnetInfo(magnet))) throw Error(t("这枚冰箱贴已占用，请换一枚。","This sticker is already in use. Choose another."));
       const goal = existing || {id:stamp(),start,periods:[],archived:false,checks:[]};
       goal.name = title;
       goal.magnet = magnet || goal.magnet || chooseMagnet(title,used);
@@ -1378,7 +1592,7 @@ class JournalSystem extends Component {
   archive(id,archived) {
     return this.change(goals => {
       const goal = goals.find(g => g.id === id);
-      if (!goal) throw Error("目标已不存在。");
+      if (!goal) throw Error(t("目标已不存在。","This goal no longer exists."));
       goal.archived = archived;
       setSchedule(goal,checkinToday(),archived ? [] : goal.weekdays,archived ? null : goal.cycle);
     });
@@ -1388,9 +1602,9 @@ class JournalSystem extends Component {
     // A queued edit or check-in may have changed the record since confirmation opened.
     return this.change(goals => {
       const index = goals.findIndex(g => g.id === goal.id);
-      if (index < 0) throw Error("目标已不存在。");
+      if (index < 0) throw Error(t("目标已不存在。","This goal no longer exists."));
       if (JSON.stringify(goals[index]) !== JSON.stringify(goal))
-        throw Error("目标或打卡记录有变动，请重新确认删除。");
+        throw Error(t("目标或打卡记录有变动，请重新确认删除。","The goal or its check-ins have changed. Confirm deletion again."));
       goals.splice(index,1);
     });
   }
@@ -1399,12 +1613,12 @@ class JournalSystem extends Component {
     await this.pending;
     if (this.loadError) throw this.loadError;
     if (!validCheckinDate(date) || date > checkinToday() || !this.goals.some(g => checkinDue(g,date)))
-      throw Error("所选日期没有打卡计划。");
+      throw Error(t("所选日期没有打卡计划。","No check-ins are scheduled for this day."));
     await this.plugin.serialize(async () => {
       const file = await this.plugin.dayFile(date);
       await this.app.vault.process(file,source => checkinSummary(source,date,this.goals));
     });
-    new Notice("已更新 " + date + " 日记的「打卡记录」",2200);
+    new Notice(t("已更新 " + date + " 日记的「打卡记录」","Updated check-ins in the daily note for "+date+"."),2200);
   }
 
   async manage() {
@@ -1440,7 +1654,7 @@ class JournalSystem extends Component {
       let leaf = ws.getLeavesOfType(type).find(l => l.getRoot() === target);
       if (!leaf) {
         leaf = side ? ws.getRightLeaf(false) : ws.getLeaf("tab");
-        if (!leaf) throw Error("无法新建视图，请检查工作区布局。");
+        if (!leaf) throw Error(t("无法新建视图，请检查工作区布局。","Couldn’t open the view. Check your workspace layout."));
         await leaf.setViewState({type,active:true});
       }
       if (side && ws.rightSplit.collapsed) ws.rightSplit.expand();
@@ -1497,9 +1711,9 @@ class JournalSystem extends Component {
       root.setAttr("aria-label",this.name);
       const top = root.createDiv({cls:"sj-sys-top"});
       const reports = button(top,this.reportTitle,() => this.report(),{cls:"sj-sys-row",icon:"chart-column"});
-      const lockButton=button(top,"立即锁定所有文件夹和私密空间",()=>this.plugin.privacy.lock(),{cls:"sj-sys-icon sj-lock-all",icon:"lock",iconOnly:true});
+      const lockButton=button(top,t("立即锁定所有文件夹和私密空间","Lock all folders and private spaces now"),()=>this.plugin.privacy.lock(),{cls:"sj-sys-icon sj-lock-all",icon:"lock",iconOnly:true});
       lockButton.classList.toggle("sj-can-lock",Boolean(this.plugin.privacy?.active()));
-      button(top,this.name+" 菜单",event => this.navigationMenu(event),{cls:"sj-sys-icon",icon:"ellipsis",iconOnly:true});
+      button(top,this.name+t(" 菜单"," menu"),event => this.navigationMenu(event),{cls:"sj-sys-icon",icon:"ellipsis",iconOnly:true});
       tree.before(root);
       this.navs.set(tree,{root,reports,lockButton});
     }
@@ -1519,15 +1733,15 @@ class JournalSystem extends Component {
     const menu = this.menu = new Menu();
     const add = (name,icon,run) => menu.addItem(item => item.setTitle(name).setIcon(icon)
       .onClick(() => Promise.resolve().then(run).catch(report)));
-    for (const [key,label,icon] of REPORT_SECTIONS) add(label+"报表",icon,() => this.report(key));
+    for (const [key,,icon] of REPORT_SECTIONS) add(reportMenuLabel(key),icon,() => this.report(key));
     menu.addSeparator();
-    if (this.plugin.privacy.active()) add("立即锁定全部","lock",()=>this.plugin.privacy.lock());
-    add("管理打卡目标","settings-2",() => this.manage());
+    if (this.plugin.privacy.active()) add(t("立即锁定全部","Lock all now"),"lock",()=>this.plugin.privacy.lock());
+    add(t("管理打卡目标","Manage goals"),"settings-2",() => this.manage());
     menu.addSeparator();
-    add("在右侧栏速记","square-pen",() => this.side("quick"));
-    add("速记回顾","history",() => this.history());
-    add("速记小窗","picture-in-picture-2",() => this.plugin.openFloat());
-    add("今日日记","calendar-days",async () => {
+    add(t("在右侧栏速记","Open quick capture in the sidebar"),"square-pen",() => this.side("quick"));
+    add(t("速记回顾","Capture history"),"history",() => this.history());
+    add(t("速记小窗","Floating quick capture"),"picture-in-picture-2",() => this.plugin.openFloat());
+    add(t("今日日记","Today’s daily note"),"calendar-days",async () => {
       const file = await this.plugin.dayFile(checkinToday());
       await this.app.workspace.getLeaf("tab").openFile(file);
     });
@@ -1536,17 +1750,17 @@ class JournalSystem extends Component {
 }
 
 function checkinFrequency(days,cycle) {
-  if (cycle) return "打卡 "+cycle.active+" 天，休息 "+cycle.rest+" 天";
-  if (days.length === 7) return "每天";
-  if (days.join() === "1,2,3,4,5") return "工作日";
-  if (days.join() === "6,7") return "周末";
-  return "周" + days.map(d => "一二三四五六日"[d-1]).join("、");
+  if (cycle) return t("打卡 "+cycle.active+" 天，休息 "+cycle.rest+" 天",cycle.active+" on, "+cycle.rest+" off");
+  if (days.length === 7) return t("每天","Daily");
+  if (days.join() === "1,2,3,4,5") return t("工作日","Weekdays");
+  if (days.join() === "6,7") return t("周末","Weekends");
+  return uiEnglish ? days.map(d => weekdayLabel(d-1)).join(", ") : "周" + days.map(d => HABIT_DAYS[d-1]).join("、");
 }
 
 class CheckinManager extends Modal {
   constructor(system) { super(system.app); this.system = system; }
   onOpen() {
-    this.setTitle("管理打卡目标");
+    this.setTitle(t("管理打卡目标","Manage goals"));
     this.modalEl.addClass("sj-goal-modal");
     this.system.managers.add(this);
     this.render();
@@ -1557,45 +1771,48 @@ class CheckinManager extends Modal {
     el.empty();
     const goals = this.system.goals;
     const heading = el.createDiv({cls:"sj-goal-head"});
-    heading.createSpan({text:"归档会停止计划，已有记录仍会计入报表。"});
-    button(heading,"新建目标",() => this.system.addGoal(),{cls:"mod-cta"});
-    if (!goals.length) el.createDiv({cls:"sj-goal-empty",text:"还没有目标，可以先从一件每天都想做的小事开始。"});
+    heading.createSpan({text:t("归档会停止计划，已有记录仍会计入报表。","Archiving stops the schedule. Past check-ins still count in reports.")});
+    button(heading,t("新建目标","New goal"),() => this.system.addGoal(),{cls:"mod-cta"});
+    if (!goals.length) el.createDiv({cls:"sj-goal-empty",text:t("还没有目标，可以先从一件每天都想做的小事开始。","No goals yet. Start with a small daily habit.")});
     for (const archived of [false,true]) {
       const list = goals.filter(g => g.archived === archived);
       if (!list.length) continue;
-      el.createDiv({cls:"sj-goal-title",text:(archived ? "已归档" : "使用中") + " · " + list.length});
+      el.createDiv({cls:"sj-goal-title",text:(archived ? t("已归档","Archived") : t("使用中","Active")) + " · " + list.length});
       for (const goal of list) {
         const row = el.createDiv({cls:"sj-goal-row"});
         magnetIcon(row,goal.magnet);
         const label = row.createDiv();
         label.createEl("strong",{text:goal.name});
-        label.createDiv({text:checkinFrequency(goal.weekdays,goal.cycle)+" · "+(goal.cycle?.anchor || goal.start)+" 起 · 已打卡 "+goal.checks.length+" 次"});
+        const count = goal.checks.length;
+        label.createDiv({text:checkinFrequency(goal.weekdays,goal.cycle)+" · "+(goal.cycle?.anchor || goal.start)+
+          t(" 起 · 已打卡 "+count+" 次"," · "+count+(count===1 ? " check-in" : " check-ins"))});
         const actions = row.createSpan({cls:"sj-goal-actions"});
-        if (!archived) button(actions,"编辑",() => new CheckinEditor(this.system,goal).open());
-        button(actions,archived ? "恢复" : "归档",() => this.system.archive(goal.id,!archived));
-        const remove = button(actions,"删除",() => this.confirmDelete(goal),{cls:"sj-goal-delete"});
-        remove.setAttr("aria-label","删除目标「"+goal.name+"」");
+        if (!archived) button(actions,t("编辑","Edit"),() => new CheckinEditor(this.system,goal).open());
+        button(actions,archived ? t("恢复","Restore") : t("归档","Archive"),() => this.system.archive(goal.id,!archived));
+        const remove = button(actions,t("删除","Delete"),() => this.confirmDelete(goal),{cls:"sj-goal-delete"});
+        remove.setAttr("aria-label",t("删除目标「"+goal.name+"」","Delete goal “"+goal.name+"”"));
       }
     }
     el.scrollTop = scroll;
   }
   confirmDelete(goal) {
     const dialog = this.confirmation = new Modal(this.app);
-    dialog.setTitle("删除打卡目标？");
+    dialog.setTitle(t("删除打卡目标？","Delete goal?"));
     const target = dialog.contentEl.createDiv({cls:"sj-goal-target"});
     magnetIcon(target,goal.magnet);
     target.createEl("strong",{text:goal.name});
     const count = goal.checks.length;
     dialog.contentEl.createEl("p",{text:count
-      ? "将永久删除这个目标和 "+count+" 条打卡记录，报表会重新统计。已写入日记的内容会保留。"
-      : "这个目标还没有打卡记录。删除后无法恢复，已写入日记的内容会保留。"});
+      ? t("将永久删除这个目标和 "+count+" 条打卡记录，报表会重新统计。已写入日记的内容会保留。",
+          "This permanently deletes the goal and "+count+(count===1 ? " check-in" : " check-ins")+". Reports will update. Your daily notes will stay unchanged.")
+      : t("这个目标还没有打卡记录。删除后无法恢复，已写入日记的内容会保留。","This goal has no check-ins. Deleting it is permanent. Your daily notes will stay unchanged.")});
     const foot = dialog.contentEl.createDiv({cls:"modal-button-container"});
-    const cancel = button(foot,"取消",() => dialog.close());
-    button(foot,"永久删除",async () => {
+    const cancel = button(foot,t("取消","Cancel"),() => dialog.close());
+    button(foot,t("永久删除","Delete permanently"),async () => {
       cancel.disabled = true;
       try {
         await this.system.deleteGoal(goal);
-        new Notice("已删除目标「"+goal.name+"」",2200);
+        new Notice(t("已删除目标「"+goal.name+"」","Deleted goal “"+goal.name+"”"),2200);
       } finally {
         dialog.close();
       }
@@ -1613,10 +1830,10 @@ class CheckinManager extends Modal {
 
 function checkinSchedulePicker(form,goal,today) {
   const modeBar = form.createDiv({cls:"sj-goal-head sj-repeat-mode"});
-  modeBar.createSpan({text:"重复方式"});
-  const tabs = modeBar.createDiv({cls:"sj-repeat-tabs",attr:{role:"group","aria-label":"重复方式"}});
-  const byWeek = button(tabs,"按周重复",()=>selectMode(false));
-  const byCycle = button(tabs,"按天循环",()=>selectMode(true));
+  modeBar.createSpan({text:t("重复方式","Repeat")});
+  const tabs = modeBar.createDiv({cls:"sj-repeat-tabs",attr:{role:"group","aria-label":t("重复方式","Repeat")}});
+  const byWeek = button(tabs,t("按周重复","Weekly"),()=>selectMode(false));
+  const byCycle = button(tabs,t("按天循环","Cycle"),()=>selectMode(true));
   const dateLabel = form.createEl("label");
   const caption = dateLabel.createSpan();
   const start = dateLabel.createEl("input",{attr:{type:"date",min:goal?.start || "1900-01-01",max:today,required:"true"}});
@@ -1625,16 +1842,17 @@ function checkinSchedulePicker(form,goal,today) {
   let cycling = !!goal?.cycle;
   const weekly = form.createDiv({cls:"sj-repeat-week"});
   const heading = weekly.createDiv({cls:"sj-goal-head"});
-  heading.createSpan({text:"每周打卡日"});
+  heading.createSpan({text:t("每周打卡日","Check-in days")});
   const presets = heading.createDiv({cls:"sj-goal-picks"});
-  const group = weekly.createDiv({cls:"sj-goal-week",attr:{role:"group","aria-label":"每周打卡日"}});
+  const group = weekly.createDiv({cls:"sj-goal-week",attr:{role:"group","aria-label":t("每周打卡日","Check-in days")}});
   const days = new Set(goal?.weekdays || CHECKIN_WEEK);
   const drawWeek = () => CHECKIN_WEEK.forEach(day => group.children[day-1].setAttr("aria-pressed",String(days.has(day))));
   for (const day of CHECKIN_WEEK) {
-    button(group,"一二三四五六日"[day-1],() => {
+    const dayButton = button(group,weekdayLabel(day-1,!uiEnglish),() => {
       if (days.has(day)) days.delete(day); else days.add(day);
       drawWeek();
     });
+    dayButton.setAttr("aria-label",weekdayLabel(day-1));
   }
   for (const preset of [CHECKIN_WEEK,CHECKIN_WEEK.slice(0,5),[6,7]]) {
     button(presets,checkinFrequency(preset),() => {
@@ -1650,37 +1868,38 @@ function checkinSchedulePicker(form,goal,today) {
   const numberField = (label,initial) => {
     const field = fields.createEl("label");
     field.createSpan({text:label});
-    const input = field.createEl("input",{attr:{type:"number",step:"1",min:"1",required:"true","aria-label":label+"天数"}});
+    const input = field.createEl("input",{attr:{type:"number",step:"1",min:"1",required:"true","aria-label":label+t("天数"," days")}});
     input.value = String(initial);
-    field.createSpan({text:"天"});
+    field.createSpan({text:t("天","days")});
     return input;
   };
-  const active = numberField("连续打卡",goal?.cycle?.active ?? 2);
-  const rest = numberField("休息",goal?.cycle?.rest ?? 1);
+  const active = numberField(t("连续打卡","Active"),goal?.cycle?.active ?? 2);
+  const rest = numberField(t("休息","Rest"),goal?.cycle?.rest ?? 1);
   const readCycle = () => ({active:Number(active.value),rest:Number(rest.value),anchor:start.value});
-  if (goal) button(fields.createDiv({cls:"sj-goal-picks"}),"从今天开始",()=>{ start.value=today; preview(); });
+  if (goal) button(fields.createDiv({cls:"sj-goal-picks"}),t("从今天开始","Start today"),()=>{ start.value=today; preview(); });
   const calendar = cycleBox.createDiv({cls:"sj-cycle-preview"});
   function preview() {
     calendar.empty();
     if (!cycling) return;
     const rule = readCycle();
     if (!validCheckinCycle(rule,goal?.start || start.value,today)) {
-      calendar.createDiv({cls:"sj-goal-note",text:"请选择有效日期，天数请填大于 0 的整数。"});
+      calendar.createDiv({cls:"sj-goal-note",text:t("请选择有效日期，天数请填大于 0 的整数。","Choose a valid date and enter whole numbers greater than zero.")});
       return;
     }
     const previewDays = Math.min(14, Number(checkinPlanEnd(today).slice(8)) - Number(today.slice(8)) + 1);
     const line = calendar.createDiv({cls:"sj-cycle-caption"});
-    line.createEl("strong",{text:previewDays < 14 ? "本月剩余安排" : "未来 14 天"});
-    line.createSpan({text:"每 "+(rule.active+rule.rest)+" 天循环"});
+    line.createEl("strong",{text:previewDays < 14 ? t("本月剩余安排","Rest of this month") : t("未来 14 天","Next 14 days")});
+    const length = rule.active+rule.rest;
+    line.createSpan({text:t("每 "+length+" 天循环",length+"-day cycle")});
     const grid = calendar.createDiv({cls:"sj-cycle-days"});
     for (let i=0;i<previewDays;i++) {
       const date = habitShift(today,i);
       const due = cycleOffset(rule,date)<rule.active;
-      const day = i===0 ? "今天" : Number(date.slice(5,7))+"/"+Number(date.slice(8));
-      const title = date+" 周"+"日一二三四五六"[new Date(date).getUTCDay()]+" · "+(due?"打卡":"休息");
+      const day = i===0 ? t("今天","Today") : Number(date.slice(5,7))+"/"+Number(date.slice(8));
+      const title = date+" "+weekdayLabel((new Date(date).getUTCDay()+6)%7)+" · "+(due?t("打卡","Check in"):t("休息","Rest"));
       const cell = grid.createDiv({cls:due ? "is-due" : "is-rest",attr:{title,"aria-label":title}});
       cell.createSpan({text:day});
-      cell.createEl("b",{text:due ? "打卡" : "休"});
+      cell.createEl("b",{text:due ? t("打卡","On") : t("休","Rest")});
     }
   }
   const note = form.createDiv({cls:"sj-goal-note"});
@@ -1694,9 +1913,9 @@ function checkinSchedulePicker(form,goal,today) {
     cycleBox.hidden=!cycling;
     active.disabled=rest.disabled=!cycling;
     start.disabled=!!goal && !cycling;
-    caption.setText(cycling ? "周期起点（第一天打卡）" : "开始日期");
-    note.setText(goal ? "修改从今天起生效，以前的计划和打卡记录保留。" :
-      cycling ? "从起点连续排期，跨周不重置。休息日不计入完成率。" : "从开始日期算起，每个计划日打卡一次。过去的计划日可以补打卡。");
+    caption.setText(cycling ? t("周期起点（第一天打卡）","Cycle start (first check-in)") : t("开始日期","Start date"));
+    note.setText(goal ? t("修改从今天起生效，以前的计划和打卡记录保留。","Changes apply from today. Earlier plans and check-ins stay unchanged.") :
+      cycling ? t("从起点连续排期，跨周不重置。休息日不计入完成率。","The cycle continues across weeks. Rest days don’t count toward your completion rate.") : t("从开始日期算起，每个计划日打卡一次。过去的计划日可以补打卡。","Check in once per scheduled day. You can also log past check-ins."));
     preview();
   }
   start.oninput=active.oninput=rest.oninput=preview;
@@ -1713,18 +1932,18 @@ class CheckinEditor extends Modal {
   onOpen() {
     const goal = this.goal;
     const today = checkinToday();
-    this.setTitle(goal ? "编辑打卡目标" : "新建打卡目标");
+    this.setTitle(goal ? t("编辑打卡目标","Edit goal") : t("新建打卡目标","New goal"));
     this.modalEl.addClass("sj-goal-modal");
     const form = this.contentEl.createEl("form",{cls:"sj-goal-form"});
-    const name = form.createEl("label",{text:"目标名称"}).createEl("input",{
-      type:"text",attr:{placeholder:"例如 阅读 20 分钟",maxlength:"48",required:"true"}
+    const name = form.createEl("label",{text:t("目标名称","Goal name")}).createEl("input",{
+      type:"text",attr:{placeholder:t("例如 阅读 20 分钟","e.g. Read for 20 minutes"),maxlength:"48",required:"true"}
     });
     name.value = goal?.name || "";
     const magnet = magnetPicker(form,name,this.system.goals,goal);
     const schedule = checkinSchedulePicker(form,goal,today);
     const foot = form.createDiv({cls:"modal-button-container"});
-    button(foot,"取消",() => this.close());
-    const submit = foot.createEl("button",{cls:"mod-cta",text:goal ? "保存修改" : "创建目标",attr:{type:"submit"}});
+    button(foot,t("取消","Cancel"),() => this.close());
+    const submit = foot.createEl("button",{cls:"mod-cta",text:goal ? t("保存修改","Save changes") : t("创建目标","Create goal"),attr:{type:"submit"}});
     form.onsubmit = async event => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -1812,48 +2031,62 @@ const MAGNET_ART = [
 ];
 
 // Illustrations are local to the plugin. Only the stable key and placements are saved.
+const MAGNET_NAMES_EN = {
+  english:"English",vocab:"Vocabulary",listening:"Listening",speaking:"Speaking",course:"Class",
+  focus:"Focus",code:"Coding",review:"Review",draw:"Drawing",diary:"Journaling",gym:"Workout",
+  run:"Running",cycling:"Cycling",swim:"Swimming",yoga:"Yoga",meditate:"Meditation",steps:"Walking",
+  sleep:"Early bedtime",tooth:"Brush teeth",weight:"Weigh in",alarm:"Wake up early",clean:"Cleaning",
+  skincare:"Skincare",medicine:"Take medicine",savings:"Save money",budget:"Track expenses",
+  phone:"Less screen time",cook:"Cooking",guitar:"Guitar",piano:"Piano",book:"Reading",
+  moon:"Crescent moon",water:"Water drop",cat:"Ginger cat",strawberry:"Strawberry",cactus:"Cactus",
+  rocket:"Rocket",toast:"Buttered toast",flower:"Daisy",whale:"Blue whale",camera:"Instant camera",
+  cherry:"Cherries",shoe:"Running shoe",sun:"Sun",bunny:"Bunny",peach:"Peach",cup:"Hot chocolate",
+  planet:"Saturn",bear:"Bear",pencil:"Pencil",leaf:"Sprout",rainbow:"Rainbow",melon:"Watermelon",
+  music:"Music",avocado:"Avocado",star:"Wishing star",penguin:"Penguin",ramen:"Ramen",dumbbell:"Dumbbell",
+  fox:"Fox",mushroom:"Mushroom",donut:"Donut",gamepad:"Gamepad",sailboat:"Sailboat",carrot:"Carrot",heart:"Flying heart"
+};
 const MAGNET_GROUPS = [
-  ["常用","english vocab book focus gym run water alarm sleep diary review meditate clean budget"],
-  ["学习","english vocab listening speaking course book pencil review focus code diary rocket"],
-  ["运动","gym dumbbell run shoe steps cycling swim yoga meditate weight"],
-  ["生活","alarm sleep water tooth skincare medicine clean savings budget phone cook diary heart sun moon leaf"],
-  ["兴趣","piano guitar music camera draw gamepad flower cactus sailboat planet rainbow star"],
-  ["趣味","cat bunny bear penguin fox whale strawberry cherry peach avocado melon carrot mushroom toast cup ramen donut"]
-].map(([label,ids])=>[label,ids.split(" ")]);
+  ["常用","english vocab book focus gym run water alarm sleep diary review meditate clean budget","Popular"],
+  ["学习","english vocab listening speaking course book pencil review focus code diary rocket","Study"],
+  ["运动","gym dumbbell run shoe steps cycling swim yoga meditate weight","Fitness"],
+  ["生活","alarm sleep water tooth skincare medicine clean savings budget phone cook diary heart sun moon leaf","Daily"],
+  ["兴趣","piano guitar music camera draw gamepad flower cactus sailboat planet rainbow star","Hobbies"],
+  ["趣味","cat bunny bear penguin fox whale strawberry cherry peach avocado melon carrot mushroom toast cup ramen donut","Fun"]
+].map(([label,ids,en])=>[label,ids.split(" "),en]);
 
 // Specific activities take priority over broad terms such as 学习 and 运动.
 const MAGNET_MATCHES = [
-  ["vocab",/背词|单词|词汇|词卡|词根|词组|vocab|anki|flashcard/i],
-  ["listening",/听力|听写|磨耳朵|精听|泛听|听英语|听英文|listening/i],
-  ["speaking",/口语|发音|跟读|朗读|演讲|speaking|pronunciation/i],
+  ["vocab",/背词|单词|词汇|词卡|词根|词组|vocab|anki|flashcard|memorize words/i],
+  ["listening",/听力|听写|磨耳朵|精听|泛听|听英语|听英文|listen(?:ing)?/i],
+  ["speaking",/口语|发音|跟读|朗读|演讲|speak(?:ing)?|pronunciation|shadowing/i],
   ["english",/英语|英文|外语|雅思|托福|四六级|多邻国|english|ielts|toefl|duolingo/i],
-  ["code",/编程|代码|刷题|算法|程序设计|前端|写程序|coding|leetcode|python/i],
-  ["focus",/专注|番茄|深度工作|自习|pomodoro|focus/i],
-  ["course",/上课|听课|课程|网课|考研|备考|大学|course/i],
+  ["code",/编程|代码|刷题|算法|程序设计|前端|写程序|coding|\bcode\b|programming|leetcode|python/i],
+  ["focus",/专注|番茄|深度工作|自习|pomodoro|focus|deep work/i],
+  ["course",/上课|听课|课程|网课|考研|备考|大学|course|class|lessons?/i],
   ["review",/复习|温习|复练|错题|计划表|清单|review/i],
-  ["draw",/绘画|画画|素描|速写|插画|水彩|美术|画图|drawing|paint/i],
+  ["draw",/绘画|画画|素描|速写|插画|水彩|美术|画图|\bdraw|sketch|paint/i],
   ["diary",/日记|日誌|日志|手账|手帐|周记|journal|diary/i],
   ["piano",/钢琴|弹琴|练琴|键盘乐|piano/i],["guitar",/吉他|尤克里里|guitar/i],
-  ["music",/琴|乐器|唱歌|音乐|听歌|声乐|music/i],["camera",/摄影|拍照|拍摄|相机|photo/i],
-  ["water",/喝水|饮水|补水|water|hydration/i],["tooth",/刷牙|牙线|口腔|洁牙|teeth|dental/i],
+  ["music",/琴|乐器|唱歌|音乐|听歌|声乐|music/i],["camera",/摄影|拍照|拍摄|相机|photo|camera/i],
+  ["water",/喝水|饮水|补水|\bwater\b(?! (?:the )?plants?)|hydrat/i],["tooth",/刷牙|牙线|口腔|洁牙|teeth|dental/i],
   ["skincare",/护肤|防晒|面膜|洗脸|保湿|skincare/i],["medicine",/吃药|服药|用药|维生素|补剂|medicine|vitamin/i],
-  ["phone",/手机|屏幕时间|短视频|社交媒体|断网|phone/i],
-  ["cycling",/骑行|骑车|单车|自行车|cycling|bike/i],["swim",/游泳|泳池|游水|swim/i],
-  ["yoga",/瑜伽|拉伸|普拉提|柔韧|yoga|stretch/i],["meditate",/冥想|静坐|正念|呼吸|禅修|meditat|mindful/i],
-  ["steps",/步数|走路|散步|步行|徒步|万步|walk|steps/i],["run",/跑步|慢跑|长跑|晨跑|夜跑|跑量|马拉松|run|jog/i],
-  ["shoe",/跑|运动鞋|跳绳|有氧|球类|打球|跳舞|dance/i],
-  ["weight",/称重|体重|称体重|减肥|减重|减脂|weight/i],
-  ["dumbbell",/哑铃|举铁|力量|增肌|卧推|深蹲|俯卧撑|撸铁/i],
-  ["gym",/健身|壶铃|训练|锻炼|运动|gym|fitness|workout/i],
+  ["phone",/手机|屏幕时间|短视频|社交媒体|断网|phone|screen time|social media/i],
+  ["cycling",/骑行|骑车|单车|自行车|cycl(?:e|ing)|bik(?:e|ing)/i],["swim",/游泳|泳池|游水|swim/i],
+  ["yoga",/瑜伽|拉伸|普拉提|柔韧|yoga|stretch|pilates/i],["meditate",/冥想|静坐|正念|呼吸|禅修|meditat|mindful/i],
+  ["steps",/步数|走路|散步|步行|徒步|万步|walk|steps|hik(?:e|ing)/i],["run",/跑步|慢跑|长跑|晨跑|夜跑|跑量|马拉松|\brun(?:s|ning)?\b|jog/i],
+  ["shoe",/跑|运动鞋|跳绳|有氧|球类|打球|跳舞|danc(?:e|ing)|cardio|jump rope/i],
+  ["weight",/称重|体重|称体重|减肥|减重|减脂|weigh in|weight(?! ?lifting|s)/i],
+  ["dumbbell",/哑铃|举铁|力量|增肌|卧推|深蹲|俯卧撑|撸铁|strength|dumbbell|weight ?lifting|lift weights|push[- ]?up|squat/i],
+  ["gym",/健身|壶铃|训练|锻炼|运动|gym|fitness|workout|exercise|training|work out/i],
   ["clean",/清洁|扫地|家务|打扫|整理|收纳|拖地|清理|clean/i],
-  ["budget",/记账|账本|记帐|支出|理财|预算|budget/i],["savings",/存钱|储蓄|攒钱|省钱|saving/i],
-  ["cook",/做饭|下厨|烹饪|煮饭|做菜|烘焙|cook/i],
-  ["cup",/咖啡|喝茶|coffee/i],["toast",/早餐|早饭/],["avocado",/饮食|轻食|膳食|蔬菜/],
-  ["strawberry",/水果|草莓/],["cat",/猫|宠物/],["flower",/花|园艺/],["leaf",/植物|浇水/],
-  ["sleep",/早睡|睡觉|睡眠|午睡|熬夜|入睡|就寝|sleep/i],["alarm",/早起|晨起|起床|按时起|闹钟|wake up/i],
-  ["book",/读|看书|阅读|学习|背诵|read|study/i],["pencil",/写|练字|字帖|书法|笔记|创作|writ/i],
+  ["budget",/记账|账本|记帐|支出|理财|预算|budget|expenses|spending/i],["savings",/存钱|储蓄|攒钱|省钱|saving|save money/i],
+  ["cook",/做饭|下厨|烹饪|煮饭|做菜|烘焙|cook|bak(?:e|ing)/i],
+  ["cup",/咖啡|喝茶|coffee|\btea\b/i],["toast",/早餐|早饭|breakfast/i],["avocado",/饮食|轻食|膳食|蔬菜|diet|vegetables/i],
+  ["strawberry",/水果|草莓|fruit|strawberr/i],["cat",/猫|宠物|\bcat\b|\bpet\b/i],["flower",/花|园艺|flower|garden/i],["leaf",/植物|浇水|plant/i],
+  ["sleep",/早睡|睡觉|睡眠|午睡|熬夜|入睡|就寝|sleep|bedtime/i],["alarm",/早起|晨起|起床|按时起|闹钟|wake up|get up|rise early/i],
+  ["book",/读|看书|阅读|学习|背诵|\bread|study|book/i],["pencil",/写|练字|字帖|书法|笔记|创作|writ|calligraphy/i],
   ["moon",/晚间|复盘|夜间|睡前|evening/i],["sun",/晒太阳|日光|晨间|morning/i],
-  ["rocket",/工作|项目|目标/],["heart",/家人|感恩|健康|陪伴|爱心/],["gamepad",/游戏|电玩/],["planet",/探索|科学|天文/]
+  ["rocket",/工作|项目|目标|\bwork\b|project|goal/i],["heart",/家人|感恩|健康|陪伴|爱心|family|gratitude|health/i],["gamepad",/游戏|电玩|gaming|video game/i],["planet",/探索|科学|天文|science|astronomy/i]
 ];
 const MAGNET_GENERAL = "star review sun heart rocket leaf pencil focus rainbow planet moon diary".split(" ");
 const MAGNET_CACHE = new Map();
@@ -1872,7 +2105,10 @@ function magnetInfo(key) {
     </filter></defs>
     <g filter="url(#rim)" fill="none" stroke="#624238" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${art[2]}</g>
   </svg>`;
-  const info = {name:art[1]+(edition ? " "+edition : ""),url:'url("data:image/svg+xml,'+encodeURIComponent(svg)+'")',edition};
+  const info = {
+    get name() { return t(art[1],MAGNET_NAMES_EN[slug])+(edition ? " "+edition : ""); },
+    url:'url("data:image/svg+xml,'+encodeURIComponent(svg)+'")',edition
+  };
   MAGNET_CACHE.set(key,info);
   return info;
 }
@@ -1932,10 +2168,10 @@ function magnetPicker(form,name,goals,goal) {
   const selection = () => picked || chooseMagnet(name.value,used);
   const panel = form.createEl("details",{cls:"sj-m-picker"});
   const header = panel.createEl("summary");
-  const tabs = panel.createDiv({cls:"sj-m-tabs",attr:{role:"group","aria-label":"贴纸分类"}});
+  const tabs = panel.createDiv({cls:"sj-m-tabs",attr:{role:"group","aria-label":t("贴纸分类","Sticker categories")}});
   const grid = panel.createDiv({cls:"sj-m-options"});
   const controls = panel.createDiv({cls:"sj-m-controls"});
-  const search = controls.createEl("input",{attr:{type:"search",placeholder:"搜贴纸或习惯","aria-label":"搜索贴纸"}});
+  const search = controls.createEl("input",{attr:{type:"search",placeholder:t("搜贴纸或习惯","Find a sticker or habit"),"aria-label":t("搜索贴纸","Search stickers")}});
   let group = 0;
   const base = key => key.split(".")[0];
   const byName = () => {
@@ -1947,12 +2183,13 @@ function magnetPicker(form,name,goals,goal) {
     const current=selection();
     header.empty();
     magnetIcon(header,current);
-    header.createSpan({text:"冰箱贴 · "+magnetInfo(current).name});
-    header.createEl("small",{text:"换一枚"});
+    header.createSpan({text:t("冰箱贴 · ","Sticker · ")+magnetInfo(current).name});
+    header.createEl("small",{text:t("换一枚","Change")});
     const q=search.value.trim().toLowerCase();
     for (let i=0;i<tabs.children.length;i++) tabs.children[i].setAttr("aria-pressed",String(!q && i===group));
     const matches = new Set(MAGNET_MATCHES.filter(([,test])=>test.test(q)).map(([key])=>key));
-    const keys = q ? MAGNET_ART.filter(([key,label])=>label.includes(q)||key.includes(q)||matches.has(key)).map(a=>a[0])
+    const keys = q ? MAGNET_ART.filter(([key,label])=>label.includes(q)||key.includes(q)||
+        MAGNET_NAMES_EN[key].toLowerCase().includes(q)||matches.has(key)).map(a=>a[0])
       : MAGNET_GROUPS[group][1];
     grid.empty();
     // Keep the selected edition visible even if the original is already taken.
@@ -1961,7 +2198,7 @@ function magnetPicker(form,name,goals,goal) {
       const key = base(current)===id ? current : used.size>=MAGNET_ART.length ? available.get(id) : id;
       const taken=used.has(key);
       const label=magnetInfo(key).name;
-      const b=button(grid,label+(taken?"（已使用）":""),()=>{
+      const b=button(grid,label+(taken?t("（已使用）"," (in use)"):""),()=>{
         picked=key;
         panel.open=false;
         draw();
@@ -1971,14 +2208,14 @@ function magnetPicker(form,name,goals,goal) {
       b.setAttr("aria-pressed",String(key===current));
       magnetIcon(b,key);
     }
-    if (!keys.length) grid.createDiv({cls:"sj-m-no-match",text:"没有匹配的贴纸，试试其他关键词。"});
+    if (!keys.length) grid.createDiv({cls:"sj-m-no-match",text:t("没有匹配的贴纸，试试其他关键词。","No stickers found. Try a different search.")});
   };
-  MAGNET_GROUPS.forEach(([label],i)=>button(tabs,label,()=>{
+  MAGNET_GROUPS.forEach(([zh,,en],i)=>button(tabs,t(zh,en),()=>{
     group=i;
     search.value="";
     draw();
   }));
-  button(controls,"按名称自动匹配",()=>{ picked=null; panel.open=false; byName(); draw(); },{cls:"sj-m-auto"});
+  button(controls,t("按名称自动匹配","Match goal name"),()=>{ picked=null; panel.open=false; byName(); draw(); },{cls:"sj-m-auto"});
   name.addEventListener("input",()=>{ byName(); draw(); });
   search.oninput=draw;
   search.onkeydown=event=>{ if (event.key==="Enter") event.preventDefault(); };
@@ -1991,7 +2228,11 @@ function magnetPicker(form,name,goals,goal) {
 const HABIT_COLORS = ["#6962d5","#df8745","#278f93","#c96188","#508bc9","#86a23d","#ac6cb0","#bd6c58"];
 const HABIT_DAYS = [..."一二三四五六日"];
 const habitPercent = s => s.planned ? Math.round(s.done * 100 / s.planned) + "%" : "—";
-const habitMD = day => Number(day.slice(5,7)) + "月" + Number(day.slice(8)) + "日";
+const habitMonths = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+const habitMD = day => {
+  const month = Number(day.slice(5,7)), date = Number(day.slice(8));
+  return t(month+"月"+date+"日",habitMonths[month-1]+" "+date);
+};
 const habitShift = (day,n) => moment(day,dayFormat).add(n,"days").format(dayFormat);
 function habitColor(system,goal) {
   return HABIT_COLORS[system.goals.indexOf(goal) % HABIT_COLORS.length];
@@ -2120,48 +2361,114 @@ function positionMagnet(el,[x,y]) {
   el.style.top="calc("+y*100+"% - "+y+" * var(--m-size))";
 }
 
-function wireMagnetDrag(board,pin,system) {
-  const el = pin.el;
+function magnetMenu(event,system,goal,date) {
+  event.preventDefault();
+  event.stopPropagation();
+  system.menu?.hide();
+  const menu = system.menu = new Menu();
+  menu.addItem(item => item.setTitle(t("移到其他日期…","Move to date…")).setIcon("calendar-days").onClick(() => {
+    const modal = new Modal(system.app);
+    modal.setTitle(t("移动「"+goal.name+"」","Move “"+goal.name+"”"));
+    const today = checkinToday();
+    const max = goal.checks.includes(date) ? today : checkinPlanEnd(today);
+    const input = modal.contentEl.createEl("input",{attr:{type:"date","aria-label":t("移到日期","Move to date"),min:"1900-01-01",max,value:date}});
+    const buttons = modal.contentEl.createDiv({cls:"modal-button-container"});
+    button(buttons,t("取消","Cancel"),() => modal.close());
+    button(buttons,t("移动","Move"),async () => {
+      await system.editOccurrence(goal,date,input.value);
+      modal.close();
+    },{cls:"mod-cta"});
+    modal.open();
+  }));
+  menu.addItem(item => item.setTitle(t("删除这一次","Delete this occurrence")).setIcon("trash-2").setWarning(true)
+    .onClick(() => system.editOccurrence(goal,date).catch(report)));
+  menu.showAtMouseEvent(event);
+}
+
+function wireMagnetDrag(board,pin,view) {
+  const {system} = view;
+  const el = pin.el, cell = board.el.parentElement, grid = cell.parentElement;
+  const doc = el.ownerDocument, win = doc.defaultView;
   let drag;
+  const targetAt = event => {
+    const target = doc.elementFromPoint(event.clientX,event.clientY)?.closest(".sj-m-day[data-date]");
+    return target?.parentElement === grid ? target : null;
+  };
+  const cancel = () => {
+    if (!drag) return;
+    drag.target?.classList.remove("is-drop","is-blocked");
+    grid.classList.remove("is-dragging");
+    el.classList.remove("is-moving");
+    el.style.removeProperty("transform");
+    win.removeEventListener("keydown",escape,true);
+    win.removeEventListener("blur",cancel);
+    view.cancelMagnetDrag = null;
+    drag = null;
+  };
+  const escape = event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      pin.moved = true;
+      cancel();
+    }
+  };
+  el.oncontextmenu = event => {
+    cancel();
+    magnetMenu(event,system,pin.goal,board.date);
+  };
   el.onpointerdown = event => {
-    if (event.button!==0 || !event.isPrimary || el.disabled) return;
+    if (event.button!==0 || !event.isPrimary || el.disabled || !pin.pos) return;
+    view.cancelMagnetDrag?.();
     pin.moved=false;
     const rect=board.el.getBoundingClientRect();
     const own=el.getBoundingClientRect();
+    el.setPointerCapture(event.pointerId);
     drag={id:event.pointerId,x:event.clientX,y:event.clientY,
       w:rect.width-own.width,h:rect.height-own.height,size:own.width};
-    el.setPointerCapture(event.pointerId);
+    view.cancelMagnetDrag = cancel;
+    win.addEventListener("keydown",escape,true);
+    win.addEventListener("blur",cancel);
   };
   el.onpointermove = event => {
     if (!drag || event.pointerId!==drag.id) return;
     const dx=event.clientX-drag.x, dy=event.clientY-drag.y;
     if (!pin.moved && Math.hypot(dx,dy)<5) return;
-    pin.moved=true;
-    el.addClass("is-moving");
-    drag.pos=[magnetClamp(pin.pos[0]+dx/Math.max(1,drag.w)),magnetClamp(pin.pos[1]+dy/Math.max(1,drag.h))];
-    positionMagnet(el,drag.pos);
+    if (!pin.moved) {
+      pin.moved=true;
+      el.addClass("is-moving");
+      grid.addClass("is-dragging");
+    }
+    el.style.transform = "translate("+dx+"px,"+dy+"px)";
+    // The pointer remains captured by the source, even over an empty date.
+    const target = targetAt(event);
+    if (target === drag.target) return;
+    drag.target?.classList.remove("is-drop","is-blocked");
+    drag.target = target;
+    if (target && target!==cell) {
+      const error = checkinMoveError(pin.goal,board.date,target.dataset.date,view.today);
+      target.addClass(error ? "is-blocked" : "is-drop");
+    }
   };
-  el.onlostpointercapture = el.onpointercancel = () => {
-    if (!drag) return;
-    drag=null;
-    el.removeClass("is-moving");
-    positionMagnet(el,pin.pos);
-  };
+  el.onlostpointercapture = el.onpointercancel = cancel;
   el.onpointerup = event => {
     if (!drag || event.pointerId!==drag.id) return;
-    const {pos,w,h,size}=drag;
-    drag=null;
-    if (!pos) return;
-    el.removeClass("is-moving");
+    const {x,y,w,h,size}=drag;
+    const target = pin.moved && targetAt(event);
+    cancel();
+    if (!target) return;
+    if (target!==cell) {
+      system.editOccurrence(pin.goal,board.date,target.dataset.date).catch(report);
+      return;
+    }
+    if (board.filtered) return;
+    const pos=[magnetClamp(pin.pos[0]+(event.clientX-x)/Math.max(1,w)),magnetClamp(pin.pos[1]+(event.clientY-y)/Math.max(1,h))];
     const near = (a,b) => Math.hypot((a[0]-b[0])*w,(a[1]-b[1])*h);
     const neighbor = board.pins.filter(p=>p!==pin).sort((a,b)=>near(pos,a.pos)-near(pos,b.pos))[0];
     const swap = neighbor && near(neighbor.pos,pos) < size*.82;
     const moves = [[pin.goal.id,...(swap ? neighbor.pos : pos)]];
     if (swap) moves.push([neighbor.goal.id,...pin.pos]);
-    system.placeMagnets(board.date,moves).catch(error => {
-      positionMagnet(el,pin.pos);
-      report(error);
-    });
+    system.placeMagnets(board.date,moves).catch(report);
   };
 }
 
@@ -2174,7 +2481,7 @@ function createMagnetBoard(cell,planned,date,week,view) {
   for (const goal of planned) {
     const done = !future && goal.checks.includes(date);
     const seed = magnetSeed(date+"|"+goal.id);
-    const label = date+" · "+goal.name+" · "+(future ? "查看计划" : done ? "取消打卡" : date===today ? "打卡" : "补打卡");
+    const label = date+" · "+goal.name+" · "+(future ? t("查看计划","View schedule") : done ? t("取消打卡","Undo check-in") : date===today ? t("打卡","Check in") : t("补打卡","Log past check-in"));
     const pin = {goal,seed};
     const btn = pin.el = habitButton(el,label,null,event => {
       if (event.detail>1 || pin.moved && event.detail!==0) return;
@@ -2185,7 +2492,7 @@ function createMagnetBoard(cell,planned,date,week,view) {
     btn.tabIndex = date===system.day() ? 0 : -1;
     btn.style.setProperty("--m-angle",((seed>>>16)%31-15)+"deg");
     magnetIcon(btn,goal.magnet);
-    if (!future && !board.filtered) wireMagnetDrag(board,pin,system);
+    wireMagnetDrag(board,pin,view);
     board.pins.push(pin);
   }
   board.pins.sort((a,b) => a.seed-b.seed);
@@ -2194,6 +2501,7 @@ function createMagnetBoard(cell,planned,date,week,view) {
 
 // The period controls describe the charts and counts. The full-year calendar
 // can page independently, so a short period still has a useful yearly context.
+
 function reportRange(period,offset,custom,today,earliest) {
   if (period === "自定义") return custom;
   if (period === "全部") return [earliest,today];
@@ -2205,7 +2513,14 @@ function reportRange(period,offset,custom,today,earliest) {
   return [first.format(dayFormat),last < today ? last : today];
 }
 
-const insightNumber = value => value.toLocaleString("zh-CN");
+const insightNumber = value => value.toLocaleString(uiEnglish ? "en-US" : "zh-CN");
+const reportMonthLabel = n => t(n+"月",["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][n-1]);
+const reportPeriodName = key => t(key,({"周":"Week","月":"Month","季":"Quarter","半年":"6 months","年":"Year","全部":"All","自定义":"Custom"})[key] || key);
+const reportInterval = unit => t("按"+unit+"统计",({"天":"Daily","周":"Weekly","月":"Monthly","年":"Yearly"})[unit]);
+const reportStatuses = new Map([["进行中","In progress"],["已完成","Completed"],["暂停","On hold"],["待开始","Not started"],["已归档","Archived"],["已取消","Canceled"]]);
+const reportStatusLabel = key => t(key,reportStatuses.get(key) ?? key);
+const reportCount = (n,noun) => insightNumber(n)+" "+noun+(n===1 ? "" : "s");
+const reportDays = n => t(n+" 天",reportCount(n,"day"));
 const insightWords = rows => rows.reduce((n,r) => n+r.words,0);
 const insightDate = day => new Date(day).getTime();
 const insightISO = ms => new Date(ms).toISOString().slice(0,10);
@@ -2235,7 +2550,7 @@ function insightTrend(start,end,created,completed) {
     else dt.setUTCDate(dt.getUTCDate()+(unit==="周" ? 7 : 1));
     const next = insightISO(+dt);
     const last = next>end ? end : insightISO(+dt-86400000);
-    const label = unit==="年" ? id : unit==="月" ? Number(id.slice(5))+"月" : cursor.slice(5).replace("-","/");
+    const label = unit==="年" ? id : unit==="月" ? reportMonthLabel(Number(id.slice(5))) : cursor.slice(5).replace("-","/");
     buckets.set(id,{start:cursor,end:last,label,created:[],completed:[]});
     cursor = next;
   }
@@ -2246,23 +2561,23 @@ function insightTrend(start,end,created,completed) {
 
 function insightHelp(app,kind) {
   const popup = new Modal(app);
-  popup.setTitle(kind==="project" ? "项目统计说明" : kind==="note" ? "笔记统计说明" : "打卡统计说明");
+  popup.setTitle(kind==="project" ? t("项目统计说明","About project reports") : kind==="note" ? t("笔记统计说明","About note reports") : t("打卡统计说明","About check-ins"));
   const lines = kind==="project" ? [
-    ["项目范围","在任意文件夹新建项目页，或把笔记属性「类型」设为「项目」。兼容原「01 项目」目录及归档中可识别的项目页。"],
-    ["当前状态","读取「状态」或 status。未填写的项目默认进行中，移到归档不代表完成。"],
-    ["期间完成","按「完成日期」「完成时间」或 completed 等日期字段统计，包含此前创建的项目。仅标为已完成且未注明日期的项目只计入状态。"],
-    ["新项目完成率","本期创建且当前状态为已完成的项目数，除以本期新建项目总数。"]
+    [t("项目范围","Which projects count?"),t("在任意文件夹新建项目页，或把笔记属性「类型」设为「项目」。兼容原「01 项目」目录及归档中可识别的项目页。","Create a project in any folder or set a note’s type property to project. Existing project folders and recognized archived projects also count.")],
+    [t("当前状态","Current status"),t("读取「状态」或 status。未填写的项目默认进行中，移到归档不代表完成。","Uses the status property. Projects without a status default to In progress. Archiving a project does not mark it complete.")],
+    [t("期间完成","Completed in this period"),t("按「完成日期」「完成时间」或 completed 等日期字段统计，包含此前创建的项目。仅标为已完成且未注明日期的项目只计入状态。","Uses a completion date such as completed, including for older projects. Projects marked complete without a date only appear in status totals.")],
+    [t("新项目完成率","New project completion"),t("本期创建且当前状态为已完成的项目数，除以本期新建项目总数。","The share of projects created in this period that are currently marked complete.")]
   ] : kind==="note" ? [
-    ["笔记范围","统计库里的 Markdown 笔记，跳过「附件」和设置中指定的附件目录。每篇笔记只计一次。"],
-    ["字数分布","默认按左侧一级文件夹汇总，包含子文件夹。切换到「所在文件夹」可分开查看各级目录。直接放在库里的笔记归入「根目录」。"],
-    ["优先按类型","先读取笔记属性「类型」或 type，没填时沿用一级文件夹。移动笔记或改名后，报表跟随当前路径更新。"],
-    ["正文字数","按当前正文估算。中文单字、外文单词各计一字，忽略属性、图片和常用 Markdown 标记。按创建日归类，编辑旧文会更新原来的字数。"]
+    [t("笔记范围","Which notes count?"),t("统计库里的 Markdown 笔记，跳过「附件」和设置中指定的附件目录。每篇笔记只计一次。","Counts each Markdown note once, excluding attachment folders.")],
+    [t("字数分布","Word distribution"),t("默认按左侧一级文件夹汇总，包含子文件夹。切换到「所在文件夹」可分开查看各级目录。直接放在库里的笔记归入「根目录」。","Top-level folders include their subfolders. Choose Parent folder to count each folder separately. Notes outside any folder appear under Vault root.")],
+    [t("优先按类型","By type"),t("先读取笔记属性「类型」或 type，没填时沿用一级文件夹。移动笔记或改名后，报表跟随当前路径更新。","Uses the type property first, then the top-level folder. The report follows moves and renames.")],
+    [t("正文字数","Word count"),t("按当前正文估算。中文单字、外文单词各计一字，忽略属性、图片和常用 Markdown 标记。按创建日归类，编辑旧文会更新原来的字数。","Estimates words from the current body, counting Chinese characters individually. Properties, images and common Markdown syntax are excluded. Edits update totals for the original creation date.")]
   ] : [
-    ["月历","点贴纸打卡或撤销，点日期打开清单。选中全部目标时，可在当天格子内拖动贴纸。"],
-    ["连续天数","在所选时间内，计划日完成任意一项即可延续。休息日跳过，今天尚未打卡不会提前中断。"],
-    ["全勤","完成当天的所有计划即计为全勤。归档目标的历史记录仍计入报表。"]
+    [t("月历","Calendar"),t("点贴纸打卡或撤销，点日期打开清单。拖动可改期，右键可删除单次安排。选中全部目标时，还能在同一格内调整贴纸位置。","Click a sticker to toggle a check-in. Click a date for its list. Drag to reschedule or right-click to remove one occurrence. With all goals selected, drag within a date to rearrange stickers.")],
+    [t("连续天数","Streaks"),t("在所选时间内，计划日完成任意一项即可延续。休息日跳过，今天尚未打卡不会提前中断。","Complete at least one goal on each scheduled day in this period. Rest days are skipped. An unfinished day will not break your streak until the day ends.")],
+    [t("全勤","Perfect days"),t("完成当天的所有计划即计为全勤。归档目标的历史记录仍计入报表。","A perfect day means you completed every scheduled goal. Archived goals still count toward past results.")]
   ];
-  if (kind!=="checkin") lines.push(["创建日期","优先读取「创建」、created 或「日期」，日记还可从文件名取日期。没有标注时采用文件创建时间。年度热力图单独翻年，点击有颜色的格子可查原文。"]);
+  if (kind!=="checkin") lines.push([t("创建日期","Creation date"),t("优先读取「创建」、created 或「日期」，日记还可从文件名取日期。没有标注时采用文件创建时间。年度热力图单独翻年，点击有颜色的格子可查原文。","Uses the created or date property, then the filename for daily notes, then the file’s creation time. The heatmap has its own year selector. Click a colored cell to see the source notes.")]);
   for (const [label,explain] of lines) {
     const row = popup.contentEl.createDiv({cls:"sj-r-explain"});
     row.createEl("strong",{text:label});
@@ -2291,18 +2606,18 @@ class InsightPanel {
   async open(row,modal) {
     checkAccess(this.app,row.path);
     const file = this.app.vault.getAbstractFileByPath(row.path);
-    if (!file || file!==row.file) throw Error("这篇笔记已移动或删除，请刷新报表。");
+    if (!file || file!==row.file) throw Error(t("这篇笔记已移动或删除，请刷新报表。","This note was moved or deleted. Refresh the report."));
     await this.app.workspace.getLeaf("tab").openFile(file);
     modal?.close();
   }
   link(list,row,modal,field) {
-    const b = habitButton(list,"打开 "+row.path,"file-text",() => this.open(row,modal),"sj-r-link",true);
+    const b = habitButton(list,t("打开 ","Open ")+row.path,"file-text",() => this.open(row,modal),"sj-r-link",true);
     const text = b.createSpan({cls:"sj-r-filename"});
     text.createEl("strong",{text:row.title});
-    text.createEl("small",{text:this.project && row.next ? "下一步 · "+row.next : row.directory || "根目录"});
+    text.createEl("small",{text:this.project && row.next ? t("下一步 · ","Next step · ")+row.next : row.directory || t("根目录","Vault root")});
     if (this.project || (row.type && row.type!==row.directory))
-      b.createSpan({cls:"sj-r-kind",text:this.project ? row.status : row.type});
-    if (!this.project) b.createSpan({cls:"sj-r-words",text:insightNumber(row.words)+" 字"});
+      b.createSpan({cls:"sj-r-kind",text:this.project ? reportStatusLabel(row.status) : row.type});
+    if (!this.project) b.createSpan({cls:"sj-r-words",text:t(insightNumber(row.words)+" 字",reportCount(row.words,"word"))});
     b.createEl("time",{text:row[field]});
     habitIcon(b,"arrow-up-right");
   }
@@ -2314,20 +2629,22 @@ class InsightPanel {
     popup.onClose=()=>guards?.delete(popup);
     popup.modalEl.addClass("sj-r-modal");
     popup.setTitle(title);
-    const search = popup.contentEl.createEl("input",{attr:{type:"search",placeholder:"搜索标题或路径","aria-label":"搜索标题或路径"}});
+    const search = popup.contentEl.createEl("input",{attr:{type:"search",placeholder:t("搜索标题或路径","Search by title or path"),"aria-label":t("搜索标题或路径","Search by title or path")}});
     const results = popup.contentEl.createDiv({cls:"sj-r-results"});
-    const sorted = rows.slice().sort((a,b) => b[field].localeCompare(a[field])||a.title.localeCompare(b.title,"zh-CN"));
+    const sorted = rows.slice().sort((a,b) => b[field].localeCompare(a[field])||a.title.localeCompare(b.title,uiEnglish ? "en-US" : "zh-CN"));
     const draw = () => {
       const q = search.value.trim().toLowerCase();
       const filtered = q ? sorted.filter(r => r.path.toLowerCase().includes(q)) : sorted;
       results.empty();
-      results.createDiv({cls:"sj-r-count",text:"共 "+filtered.length+" "+this.unit+" · 按"+(field==="created" ? "创建" : "完成")+"日期排列"});
+      const summary=t("共 "+filtered.length+" "+this.unit+" · 按"+(field==="created" ? "创建" : "完成")+"日期排列",
+        reportCount(filtered.length,this.project ? "project" : "note")+" · Sorted by "+(field==="created" ? "creation" : "completion")+" date");
+      results.createDiv({cls:"sj-r-count",text:summary});
       let limit=0;
       const more = () => {
         for (const row of filtered.slice(limit,limit+50)) this.link(results,row,popup,field);
         limit+=50;
         if (filtered.length>limit) {
-          const next = habitButton(results,"显示更多","chevron-down",() => { next.remove(); more(); });
+          const next = habitButton(results,t("显示更多","Show more"),"chevron-down",() => { next.remove(); more(); });
         }
       };
       more();
@@ -2341,9 +2658,12 @@ class InsightPanel {
     const bar = parent.createDiv({cls:"sj-h-row sj-r-controls"});
     const left = bar.createDiv({cls:"sj-h-actions"});
     const date = moment(start,dayFormat);
-    const year = start.slice(0,4)+" 年";
-    const names = {"年":year,"月":year+" "+(date.month()+1)+" 月","季":year+" 第 "+(Math.floor(date.month()/3)+1)+" 季度",
-      "半年":year+(date.month()<6 ? " 上半年" : " 下半年"),"全部":"全部时间","自定义":"自定义","周":habitMD(start)+" – "+habitMD(end)};
+    const year = start.slice(0,4)+t(" 年","");
+    const month=date.month()+1, quarter=Math.ceil(month/3);
+    const names = {"年":year,"月":t(year+" "+month+" 月",reportMonthLabel(month)+" "+year),
+      "季":t(year+" 第 "+quarter+" 季度","Q"+quarter+" "+year),
+      "半年":t(year+(month<=6 ? " 上半年" : " 下半年"),(month<=6 ? "H1 " : "H2 ")+year),
+      "全部":t("全部时间","All time"),"自定义":reportPeriodName("自定义"),"周":habitMD(start)+" – "+habitMD(end)};
     left.createEl("h2",{text:names[this.period]});
     const move = (period,offset) => {
       this.offset=offset;
@@ -2352,13 +2672,13 @@ class InsightPanel {
       this.draw();
     };
     if (this.period!=="全部" && this.period!=="自定义") {
-      habitArrow(left,"上一期",-1,() => move(this.period,this.offset-1),start<="1900-01-01");
-      habitArrow(left,"下一期",1,() => move(this.period,this.offset+1),!this.offset);
-      if (this.offset) habitButton(left,"本期",null,() => move(this.period,0),"sj-h-reset");
+      habitArrow(left,t("上一期","Previous period"),-1,() => move(this.period,this.offset-1),start<="1900-01-01");
+      habitArrow(left,t("下一期","Next period"),1,() => move(this.period,this.offset+1),!this.offset);
+      if (this.offset) habitButton(left,t("本期","Current"),null,() => move(this.period,0),"sj-h-reset");
     }
     const choices = bar.createDiv({cls:"sj-r-period"});
     for (const key of ["周","月","季","半年","年","全部","自定义"]) {
-      const b = habitButton(choices,key,null,() => {
+      const b = habitButton(choices,reportPeriodName(key),null,() => {
         if (key==="自定义") this.custom ||= [start,end];
         move(key,0);
       });
@@ -2367,19 +2687,19 @@ class InsightPanel {
     if (this.period==="自定义") {
       const dates = parent.createDiv({cls:"sj-h-actions sj-r-dates"});
       const inputs = (this.draft || this.custom).map((value,i) => {
-        if (i) dates.createSpan({text:"至"});
-        const input = dates.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":i?"结束日期":"开始日期"}});
+        if (i) dates.createSpan({text:t("至","to")});
+        const input = dates.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":i?t("结束日期","End date"):t("开始日期","Start date")}});
         input.oninput = () => this.draft=inputs.map(d=>d.value);
         return input;
       });
-      habitButton(dates,"应用",null,() => {
+      habitButton(dates,t("应用","Apply"),null,() => {
         const [a,b]=inputs.map(d=>d.value);
-        if (!validCheckinDate(a)||!validCheckinDate(b)||a>b||b>this.today) throw Error("请选择截至今天的有效日期范围。");
+        if (!validCheckinDate(a)||!validCheckinDate(b)||a>b||b>this.today) throw Error(t("请选择截至今天的有效日期范围。","Choose a valid date range ending today or earlier."));
         this.custom=[a,b]; this.draft=null;
         move("自定义",0);
       },"sj-h-primary");
     }
-    parent.createDiv({cls:"sj-r-caption",text:start+" — "+end+(this.skipped ? " · 跳过 "+this.skipped+" 篇无法读取的文件" : "")});
+    parent.createDiv({cls:"sj-r-caption",text:start+" — "+end+(this.skipped ? t(" · 跳过 "+this.skipped+" 篇无法读取的文件"," · Skipped "+reportCount(this.skipped,"unreadable file")) : "")});
   }
 
 
@@ -2401,36 +2721,37 @@ class InsightPanel {
     const created = this.rows.filter(r=>inRange(r.created));
     const completed = this.project ? this.rows.filter(r=>inRange(r.completed)) : [];
     const project=this.project;
-    const noun=project?"项目":"笔记";
+    const noun=project?t("项目","projects"):t("笔记","notes");
+    const newLabel=t("新建","New ")+noun;
     this.controls(parent,start,end);
     const totals = parent.createDiv({cls:"sj-r-summary"});
     const metric = (name,value,unit,rows,field="created") => {
-      const item = rows?.length ? habitButton(totals,"查看"+name+" · "+rows.length+this.unit,null,
+      const item = rows?.length ? habitButton(totals,t("查看"+name+" · "+rows.length+this.unit,"View "+name+" · "+rows.length),null,
         () => this.showFiles(name,rows,field),"sj-r-stat",true) : totals.createDiv({cls:"sj-r-stat"});
       item.createSpan({text:name});
       const number = item.createDiv();
       number.createEl("strong",{text:typeof value==="number" ? insightNumber(value) : value});
-      if (unit) number.createSpan({text:unit});
+      if (unit && !uiEnglish) number.createSpan({text:unit});
     };
-    metric("新建"+noun,created.length,this.unit,created);
+    metric(newLabel,created.length,this.unit,created);
     if (project) {
       const done=created.filter(r=>r.status==="已完成");
       const doing=created.filter(r=>r.status==="进行中");
-      metric("期间完成",completed.length,"个",completed,"completed");
-      metric("仍在进行",doing.length,"个",doing);
-      metric("新项目完成率",created.length ? Math.round(100*done.length/created.length)+"%" : "—","",done);
+      metric(t("期间完成","Completed"),completed.length,"个",completed,"completed");
+      metric(t("仍在进行","In progress"),doing.length,"个",doing);
+      metric(t("新项目完成率","Completion rate"),created.length ? Math.round(100*done.length/created.length)+"%" : "—","",done);
     } else {
-      metric("正文字数",insightWords(created),"字");
-      metric("创作天数",new Set(created.map(r=>r.created)).size,"天");
-      metric("日均新建",+(created.length/insightDays(start,end)).toFixed(2),"篇");
+      metric(t("正文字数","Word count"),insightWords(created),"字");
+      metric(t("创作天数","Writing days"),new Set(created.map(r=>r.created)).size,"天");
+      metric(t("日均新建","Notes per day"),+(created.length/insightDays(start,end)).toFixed(2),"篇");
     }
     if (!this.rows.length) {
       const empty=parent.createDiv({cls:"sj-r-onboard"});
       habitIcon(empty,project ? "folder-kanban":"notebook-text");
       const message=empty.createDiv();
-      message.createEl("strong",{text:project ? "还没有项目页" : "还没有可统计的笔记"});
-      message.createDiv({text:project ? "新建项目页，或把已有笔记的类型设为「项目」。" : "创建一篇 Markdown 笔记后，这里会自动更新。"});
-      if (project) habitButton(empty,"新建项目","plus",() => new InsightProjectForm(this.app).open(),"sj-h-primary");
+      message.createEl("strong",{text:project ? t("还没有项目页","No projects yet") : t("还没有可统计的笔记","No notes yet")});
+      message.createDiv({text:project ? t("新建项目页，或把已有笔记的类型设为「项目」。","Create a project or set a note’s type property to project.") : t("创建一篇 Markdown 笔记后，这里会自动更新。","Create a Markdown note to see it here.")});
+      if (project) habitButton(empty,t("新建项目","New project"),"plus",() => new InsightProjectForm(this.app).open(),"sj-h-primary");
     }
     this.heatmap(parent,Number(end.slice(0,4)));
     if (this.rows.length) {
@@ -2439,10 +2760,10 @@ class InsightPanel {
       this.distribution(charts,created);
       const recent=parent.createDiv({cls:"sj-r-recent"});
       const head=recent.createDiv({cls:"sj-h-row"});
-      head.createEl("h3",{text:"最近新建的"+noun});
-      if (created.length) habitButton(head,"查看全部 "+created.length+" "+this.unit,"arrow-up-right",()=>this.showFiles("新建"+noun,created));
+      head.createEl("h3",{text:t("最近新建的","Recent ")+noun});
+      if (created.length) habitButton(head,t("查看全部 "+created.length+" "+this.unit,"View all "+created.length),"arrow-up-right",()=>this.showFiles(newLabel,created));
       for (const row of created.slice(0,5)) this.link(recent,row,null,"created");
-      if (!created.length) recent.createDiv({cls:"sj-h-empty",text:"这个时间段没有新建"+noun+"。"});
+      if (!created.length) recent.createDiv({cls:"sj-h-empty",text:t("这个时间段没有新建"+noun+"。","No new "+noun+" in this period.")});
     }
     this.view.contentEl.scrollTop=scroll;
     restoreHabitFocus(parent,focus);
@@ -2458,16 +2779,16 @@ class InsightPanel {
     const rows=this.rows.filter(r=>r.created.startsWith(y+"-"));
     const grouped=insightGroups(rows,"created");
     const max=Math.max(1,...Array.from(grouped.values(),list=>list.length));
-    const title=this.project ? "项目创建热力图" : "笔记创建热力图";
+    const title=this.project ? t("项目创建热力图","Project creation heatmap") : t("笔记创建热力图","Note creation heatmap");
     const card=parent.createDiv({cls:"sj-r-panel sj-r-calendar"});
     const head=card.createDiv({cls:"sj-h-row"});
     head.createEl("h3",{text:title});
     const arrows=head.createDiv({cls:"sj-h-actions"});
     const change=year=>{ this.year=year; this.draw(); };
-    habitArrow(arrows,"热力图上一年",-1,()=>change(y-1),y<=1900);
-    const back=habitButton(arrows,y+" 年",null,()=>change(current),"sj-r-year");
-    back.title="回到今年";
-    habitArrow(arrows,"热力图下一年",1,()=>change(y+1),y>=current);
+    habitArrow(arrows,t("热力图上一年","Previous heatmap year"),-1,()=>change(y-1),y<=1900);
+    const back=habitButton(arrows,y+t(" 年",""),null,()=>change(current),"sj-r-year");
+    back.title=t("回到今年","Back to this year");
+    habitArrow(arrows,t("热力图下一年","Next heatmap year"),1,()=>change(y+1),y>=current);
     const scroller=card.createDiv({cls:"sj-r-scroll"});
     const map=scroller.createDiv({cls:"sj-r-map"});
     map.style.setProperty("--cols",String(weeks));
@@ -2475,18 +2796,19 @@ class InsightPanel {
     for (let m=1;m<=12;m++) {
       const monthStart=y+"-"+String(m).padStart(2,"0")+"-01";
       const col=1+Math.floor((pad+insightDays(start,monthStart)-1)/7);
-      axis.createSpan({text:m+"月"}).style.gridColumn=String(col);
+      axis.createSpan({text:reportMonthLabel(m)}).style.gridColumn=String(col);
     }
     const labels=map.createDiv({cls:"sj-r-days"});
-    for (const day of ["一","","三","","五","","日"]) labels.createSpan({text:day});
+    for (let i=0;i<7;i++) labels.createSpan({text:i%2 ? "" : weekdayLabel(i,true)});
     const grid=map.createDiv({cls:"sj-r-grid"});
     const foot=card.createDiv({cls:"sj-h-row sj-r-heatfoot"});
-    const summary=y+" 年共新建 "+insightNumber(rows.length)+" "+this.unit+" · 活跃 "+grouped.size+" 天";
+    const summary=t(y+" 年共新建 "+insightNumber(rows.length)+" "+this.unit+" · 活跃 "+grouped.size+" 天",
+      reportCount(rows.length,this.project ? "project" : "note")+" created in "+y+" · "+reportCount(grouped.size,"active day"));
     const info=foot.createSpan({text:summary});
     const key=foot.createDiv({cls:"sj-r-key"});
-    key.createSpan({text:"少"});
+    key.createSpan({text:t("少","Less")});
     for (let n=0;n<5;n++) key.createEl("i",{cls:"sj-r-l"+n});
-    key.createSpan({text:"多"});
+    key.createSpan({text:t("多","More")});
     for (let i=0;i<pad;i++) grid.createSpan();
     let chosen;
     const cells=[];
@@ -2494,12 +2816,13 @@ class InsightPanel {
     for (let day=0;day<count;day++) {
       const date=insightISO(startMS+day*86400000);
       if (date>this.today) {
-        grid.createSpan({cls:"sj-r-future",attr:{title:date+" · 尚未到来"}});
+        grid.createSpan({cls:"sj-r-future",attr:{title:date+t(" · 尚未到来"," · Upcoming")}});
         continue;
       }
       const list=grouped.get(date) || [];
       const level=max<=8 ? Math.ceil(4*list.length/Math.max(4,max)) : Math.ceil(4*Math.log1p(list.length)/Math.log1p(max));
-      const label=date+" · 新建 "+list.length+" "+this.unit+(this.project ? "项目":"笔记");
+      const label=date+" · "+t("新建 "+list.length+" "+this.unit+(this.project ? "项目":"笔记"),
+        reportCount(list.length,this.project ? "project" : "note")+" created");
       const tile=habitButton(grid,label,null,()=>this.showFiles(label,list),"sj-r-day sj-r-l"+level,true);
       tile.dataset.date=date;
       if (!list.length) tile.setAttr("aria-disabled","true");
@@ -2527,23 +2850,23 @@ class InsightPanel {
     const {unit,items}=insightTrend(start,end,created,completed);
     const panel=parent.createDiv({cls:"sj-r-panel sj-r-trend"});
     const head=panel.createDiv({cls:"sj-h-row"});
-    head.createEl("h3",{text:project ? "项目进度" : "笔记增长"});
-    habitTabs(head,project ? [["count","分段"],["line","累计"]] : [["count","篇数"],["words","字数"]],
+    head.createEl("h3",{text:project ? t("项目进度","Project progress") : t("笔记增长","Note growth")});
+    habitTabs(head,project ? [["count",t("分段","Per period")],["line",t("累计","Cumulative")]] : [["count",t("篇数","Notes")],["words",t("字数","Words")]],
       this.metric,key=>{this.metric=key;this.draw();});
     const line=this.metric==="line";
     const words=this.metric==="words";
-    const unitText=words ? "字":this.unit;
+    const unitText=t(words ? "字":this.unit,"");
     const footer=panel.createDiv({cls:"sj-r-series"});
-    const labels=project?["新建","完成"]:[words?"正文字数":"新建"];
+    const labels=project?[t("新建","Created"),t("完成","Completed")]:[words?t("正文字数","Words"):t("新建","Created")];
     const totals=project?[created.length,completed.length]:[words?insightWords(created):created.length];
     labels.forEach((name,i)=>{
       const row=footer.createSpan();
       row.createEl("i",{cls:"sj-r-color"+i});
       row.createSpan({text:name+" "+insightNumber(totals[i])+unitText});
     });
-    const hint=footer.createSpan({text:"按"+unit+"统计"});
+    const hint=footer.createSpan({text:reportInterval(unit)});
     if (!totals.some(Boolean)) {
-      panel.createDiv({cls:"sj-h-empty",text:words?"这段时间没有可统计的正文。":"这段时间还没有记录。"});
+      panel.createDiv({cls:"sj-h-empty",text:words?t("这段时间没有可统计的正文。","No text to count in this period."):t("这段时间还没有记录。","No activity in this period.")});
       return;
     }
     const series=[0,0];
@@ -2593,7 +2916,7 @@ class InsightPanel {
         if (line) { bar.addClass("is-line"); mark.style.bottom=100*value/max+"%"; }
         else mark.style.height=100*value/max+"%";
         bar.onmouseenter=bar.onfocus=()=>hint.setText(item.label+" · "+labels[j]+" "+insightNumber(value)+unitText);
-        bar.onmouseleave=bar.onblur=()=>hint.setText("按"+unit+"统计");
+        bar.onmouseleave=bar.onblur=()=>hint.setText(reportInterval(unit));
       });
       if (i%stride===0) slot.createSpan({text:item.label});
     });
@@ -2603,10 +2926,10 @@ class InsightPanel {
     const project=this.project;
     const panel=parent.createDiv({cls:"sj-r-panel sj-r-mix"});
     const head=panel.createDiv({cls:"sj-h-row"});
-    head.createEl("h3",{text:project?"新建项目的当前状态":"字数分布"});
+    head.createEl("h3",{text:project?t("新建项目的当前状态","New project status"):t("字数分布","Word distribution")});
     if (!project) {
-      const group=head.createEl("select",{cls:"sj-r-group",attr:{"aria-label":"字数分组方式"}});
-      for (const [value,label] of NOTE_GROUPS) group.createEl("option",{text:label,attr:{value}});
+      const group=head.createEl("select",{cls:"sj-r-group",attr:{"aria-label":t("字数分组方式","Group word counts by")}});
+      for (const [value,label] of NOTE_GROUPS) group.createEl("option",{text:t(label,({folder:"Top-level folder",directory:"Parent folder",type:"By type"})[value]),attr:{value}});
       group.value=this.groupBy;
       group.onchange=()=>{
         this.groupBy=group.value;
@@ -2617,17 +2940,17 @@ class InsightPanel {
     const grouped=insightGroups(rows,this.groupBy);
     const total=project ? rows.length : insightWords(rows);
     if (!total) {
-      panel.createDiv({cls:"sj-h-empty",text:project?"本期没有新建项目。":"本期没有可统计的正文。"});
+      panel.createDiv({cls:"sj-h-empty",text:project?t("本期没有新建项目。","No new projects in this period."):t("本期没有可统计的正文。","No text to count in this period.")});
       return;
     }
     const groups=[...grouped].map(([key,group])=>({
-      name:key || (grouped.has("根目录") ? "根目录 /" : "根目录"),
+      name:key || (grouped.has(t("根目录","Vault root")) ? t("根目录 /","Vault root /") : t("根目录","Vault root")),
       group,value:project?group.length:insightWords(group)
     }))
       .sort((a,b)=>b.value-a.value);
     if (project && groups.length>8) {
       const rest=groups.splice(7);
-      groups.push({name:"其他分类",group:rest.flatMap(item=>item.group),value:rest.reduce((n,item)=>n+item.value,0)});
+      groups.push({name:t("其他分类","Other"),group:rest.flatMap(item=>item.group),value:rest.reduce((n,item)=>n+item.value,0)});
     }
     const palette=["#278650","#478cd4","#d4a138","#9368cc","#299f9d","#dc7460","#63758e","#a68b74"];
     const statusColors={"进行中":"#478cd4","已完成":"#278650","暂停":"#d4a138","待开始":"#8996a7","已归档":"#9368cc","已取消":"#dc7460"};
@@ -2642,12 +2965,13 @@ class InsightPanel {
       const pct=100*value/total;
       if (pct) stops.push(color+" "+offset+"% "+(offset+pct)+"%");
       offset+=pct;
-      const amount=insightNumber(value)+(project?" 个":" 字");
-      const text=name+" · "+amount+" · "+pct.toFixed(1)+"%";
+      const amount=t(insightNumber(value)+(project?" 个":" 字"),project ? insightNumber(value) : reportCount(value,"word"));
+      const label=project ? reportStatusLabel(name) : name;
+      const text=label+" · "+amount+" · "+pct.toFixed(1)+"%";
       const row=habitButton(legend,text,null,()=>this.showFiles(text,group),"sj-r-category",true);
       row.style.setProperty("--category",color);
       if (!project) row.createEl("i");
-      row.createSpan({text:name});
+      row.createSpan({text:label});
       if (project) row.createSpan({cls:"sj-r-status-track"}).createEl("i").style.width=pct+"%";
       row.createEl("b",{text:amount});
       if (!project) row.createEl("small",{text:+pct.toFixed(1)+"%"});
@@ -2656,11 +2980,11 @@ class InsightPanel {
       ring.style.backgroundImage="conic-gradient("+stops.join(",")+")";
       const label=ring.createDiv();
       label.createEl("strong",{text:insightNumber(total)});
-      label.createSpan({text:"字"});
+      label.createSpan({text:t("字","words")});
     } else {
       const unknown=rows.filter(r=>r.status==="已完成"&&!r.completed);
-      if (unknown.length) habitButton(panel,unknown.length+" 个已完成项目未填完成日期","info",
-        ()=>this.showFiles("缺少完成日期",unknown),"sj-r-unknown");
+      if (unknown.length) habitButton(panel,t(unknown.length+" 个已完成项目未填完成日期",reportCount(unknown.length,"completed project")+" without a date"),"info",
+        ()=>this.showFiles(t("缺少完成日期","Missing completion date"),unknown),"sj-r-unknown");
     }
   }
 }
@@ -2669,34 +2993,44 @@ class InsightPanel {
 // from an empty report, using the existing vault template when available.
 class InsightProjectForm extends Modal {
   onOpen() {
-    this.setTitle("新建项目");
+    this.setTitle(t("新建项目","New project"));
     const form=this.contentEl.createEl("form",{cls:"sj-goal-form"});
-    const name=form.createEl("label",{text:"项目名称"}).createEl("input",{attr:{type:"text",required:true,placeholder:"项目名称"}});
+    const name=form.createEl("label",{text:t("项目名称","Project name")}).createEl("input",{attr:{type:"text",required:true,placeholder:t("项目名称","Project name")}});
     const folder=destinationFolder(form,this.app,"project",PROJECTS);
-    form.createDiv({cls:"sj-goal-note",text:"新项目的默认状态为进行中。"});
+    form.createDiv({cls:"sj-goal-note",text:t("新项目的默认状态为进行中。","New projects start with the status In progress.")});
     const foot=form.createDiv({cls:"modal-button-container"});
-    button(foot,"取消",()=>this.close());
-    const save=foot.createEl("button",{text:"创建并打开",cls:"mod-cta",attr:{type:"submit"}});
+    button(foot,t("取消","Cancel"),()=>this.close());
+    const save=foot.createEl("button",{text:t("创建并打开","Create and open"),cls:"mod-cta",attr:{type:"submit"}});
     form.onsubmit=async event=>{
       event.preventDefault();
       if (save.disabled) return;
       save.disabled=true;
       try {
         const title=name.value.trim().replace(/\.md$/i,"").trim();
-        if (!title || /[\x00-\x1f<>:"/\\|?*#\[\]^]|^[.]|[.]$/.test(title)) throw Error("请输入有效的项目名。");
+        if (!title || /[\x00-\x1f<>:"/\\|?*#\[\]^]|^[.]|[.]$/.test(title)) throw Error(t("请输入有效的项目名。","Enter a valid project name."));
         const {vault,workspace}=this.app;
         const path=folder.prefix()+title+".md";
-        if (vault.getAbstractFileByPath(path)) throw Error("已有同名项目。");
-        const template=vault.getAbstractFileByPath("模板/项目模板.md");
+        if (vault.getAbstractFileByPath(path)) throw Error(t("已有同名项目。","A project with this name already exists."));
+        const templates=["模板/项目模板.md","Templates/Project template.md"];
+        if (uiEnglish) templates.reverse();
+        const template=templates.map(path=>vault.getAbstractFileByPath(path)).find(Boolean);
         if (template) checkAccess(this.app,template.path);
-        let body=template ? await vault.cachedRead(template) : "## 怎样算完成\n\n## 进展与决定\n";
+        let body=template ? await vault.cachedRead(template) : t("## 怎样算完成\n\n## 进展与决定\n","## Definition of done\n\n## Progress and decisions\n");
         body=body.replaceAll("{{date}}",checkinToday());
-        const fields={"类型":"项目","创建":checkinToday(),"状态":"进行中","完成日期":"","下一步":""};
         const yaml=body.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-        const extra=Object.entries(fields).filter(([key])=>!yaml || !new RegExp("^"+key+"\\s*:","m").test(yaml[1]))
-          .map(([key,value])=>key+": "+value);
+        // Respect either language in existing templates, including English field aliases.
+        const fields=[
+          ["类型","type","项目","project"],
+          ["创建","created",checkinToday(),checkinToday(),"创建日期|创建时间|日期|date|created[-_ ]?(?:at|date)"],
+          ["状态","status","进行中","in progress"],
+          ["完成日期","completed","","","完成时间|完成|completed[-_ ]?(?:at|date)|completion[-_ ]?date|finished(?:[-_ ]?at)?|done"],
+          ["下一步","next","","","next[-_ ]?action"]
+        ];
+        const extra=fields.filter(([zh,en,,,aliases])=>!yaml ||
+          !new RegExp("^(?:"+zh+"|"+en+(aliases ? "|"+aliases : "")+")\\s*:","im").test(yaml[1]))
+          .map(([zh,en,zhValue,enValue])=>t(zh,en)+": "+t(zhValue,enValue));
         if (extra.length) body="---\n"+extra.join("\n")+"\n"+(yaml ? body.slice(body.indexOf("\n")+1) : "---\n\n"+body);
-        if (folder.prefix()+title+".md"!==path) throw Error("保存位置已变化，请重新选择文件夹。");
+        if (folder.prefix()+title+".md"!==path) throw Error(t("保存位置已变化，请重新选择文件夹。","The destination changed. Choose the folder again."));
         const file=await vault.create(path,body);
         folder.remember(file);
         this.close();
@@ -2735,6 +3069,7 @@ class CheckinReportView extends ItemView {
   async onClose() {
     this.revision++;
     this.panels.clear();
+    this.cancelMagnetDrag?.();
     this.calendarObserver?.disconnect();
     this.contentEl.empty();
     this.contentEl.removeClass("sj-h-report");
@@ -2753,14 +3088,14 @@ class CheckinReportView extends ItemView {
   }
   renderReportTabs(page) {
     const nav=page.createDiv({cls:"sj-r-tabs",attr:{role:"group","aria-label":this.getDisplayText()}});
-    for (const [key,name,icon] of REPORT_SECTIONS) {
-      const b=habitButton(nav,name,icon,()=>this.switchSection(key),"sj-r-tab");
+    for (const [key,,icon] of REPORT_SECTIONS) {
+      const b=habitButton(nav,reportSectionLabel(key),icon,()=>this.switchSection(key),"sj-r-tab");
       b.setAttr("aria-pressed",String(key===this.section));
     }
     const actions=nav.createDiv({cls:"sj-h-actions"});
-    if (this.section==="project") habitButton(actions,"新建项目","plus",()=>new InsightProjectForm(this.app).open(),"sj-h-icon",true);
-    habitButton(actions,"统计说明","info",()=>insightHelp(this.app,this.section),"sj-h-icon",true);
-    if (this.section!=="checkin") habitButton(actions,"刷新报表","refresh-cw",()=>{
+    if (this.section==="project") habitButton(actions,t("新建项目","New project"),"plus",()=>new InsightProjectForm(this.app).open(),"sj-h-icon",true);
+    habitButton(actions,t("统计说明","About this report"),"info",()=>insightHelp(this.app,this.section),"sj-h-icon",true);
+    if (this.section!=="checkin") habitButton(actions,t("刷新报表","Refresh report"),"refresh-cw",()=>{
       this.system.index.reset();
       return this.refresh();
     },"sj-h-icon",true);
@@ -2776,7 +3111,7 @@ class CheckinReportView extends ItemView {
       host.dataset.section=section;
       const page=host.createDiv({cls:"sj-h-page"});
       this.renderReportTabs(page);
-      page.createDiv({cls:"sj-h-empty",text:"正在整理"+(section==="project"?"项目":"笔记")+"…"});
+      page.createDiv({cls:"sj-h-empty",text:t("正在整理","Loading ")+(section==="project"?t("项目","projects"):t("笔记","notes"))+"…"});
     }
     try {
       const rows=await this.system.index.rows(section);
@@ -2792,7 +3127,7 @@ class CheckinReportView extends ItemView {
       host.empty();
       const page=host.createDiv({cls:"sj-h-page"});
       this.renderReportTabs(page);
-      page.createDiv({cls:"sj-h-empty",text:"报表读取失败，请点击右上方刷新重试。"});
+      page.createDiv({cls:"sj-h-empty",text:t("报表读取失败，请点击右上方刷新重试。","Could not load this report. Click Refresh to try again.")});
       report(e);
     }
   }
@@ -2821,6 +3156,7 @@ class CheckinReportView extends ItemView {
     }
     this.today = today;
     const revision=++this.revision;
+    this.cancelMagnetDrag?.();
     this.calendarObserver?.disconnect();
     if (this.section!=="checkin") return this.insights(revision);
     host.dataset.section="checkin";
@@ -2832,10 +3168,10 @@ class CheckinReportView extends ItemView {
     const page = host.createDiv({cls:"sj-h-page"});
     this.renderReportTabs(page);
     const topbar = page.createDiv({cls:"sj-h-row sj-h-toolbar"});
-    habitTabs(topbar,[["calendar","月历","calendar-days"],["review","回顾","chart-spline"]],this.page,p => this.switchPage(p));
+    habitTabs(topbar,[["calendar",t("月历","Calendar"),"calendar-days"],["review",t("回顾","Review"),"chart-spline"]],this.page,p => this.switchPage(p));
     const actions = topbar.createDiv({cls:"sj-h-actions"});
-    habitButton(actions,"管理目标","sliders-horizontal",() => this.system.manage(),"sj-h-manage");
-    habitButton(actions,"今日打卡","circle-check",() => this.system.side("checkin"),"sj-h-primary");
+    habitButton(actions,t("管理目标","Manage goals"),"sliders-horizontal",() => this.system.manage(),"sj-h-manage");
+    habitButton(actions,t("今日打卡","Check in today"),"circle-check",() => this.system.side("checkin"),"sj-h-primary");
     if (this.system.loadError) {
       page.createDiv({cls:"sj-h-empty",text:this.system.loadError.message});
       return;
@@ -2844,9 +3180,9 @@ class CheckinReportView extends ItemView {
       const box = page.createDiv({cls:"sj-h-invite"});
       habitIcon(box,"sprout");
       const message = box.createDiv();
-      message.createEl("strong",{text:"从一件小事开始"});
-      message.createDiv({text:"按星期或天数安排计划，完成后在右栏打卡。"});
-      habitButton(box,"新建目标","plus",() => this.system.addGoal(),"sj-h-primary");
+      message.createEl("strong",{text:t("从一件小事开始","Start small")});
+      message.createDiv({text:t("按星期或天数安排计划，完成后在右栏打卡。","Set a weekly or repeating schedule, then check in from the sidebar.")});
+      habitButton(box,t("新建目标","New goal"),"plus",() => this.system.addGoal(),"sj-h-primary");
     }
     if (this.page === "calendar") this.calendar(page,goals);
     else this.review(page,goals);
@@ -2856,10 +3192,10 @@ class CheckinReportView extends ItemView {
 
   picker(parent) {
     if (this.system.goals.length < 2) return;
-    const select = parent.createEl("select",{cls:"sj-h-picker",attr:{"aria-label":"筛选目标"}});
-    select.createEl("option",{text:"全部目标",attr:{value:""}});
+    const select = parent.createEl("select",{cls:"sj-h-picker",attr:{"aria-label":t("筛选目标","Filter goals")}});
+    select.createEl("option",{text:t("全部目标","All goals"),attr:{value:""}});
     for (const goal of this.system.goals) {
-      select.createEl("option",{text:goal.name+(goal.archived ? "（已归档）" : ""),attr:{value:goal.id}});
+      select.createEl("option",{text:goal.name+(goal.archived ? t("（已归档）"," (archived)") : ""),attr:{value:goal.id}});
     }
     select.value = this.goalId;
     select.onchange = () => { this.goalId = select.value; this.refresh(); };
@@ -2874,31 +3210,31 @@ class CheckinReportView extends ItemView {
     const date = this.system.day();
     const head = page.createDiv({cls:"sj-h-row sj-h-monthhead"});
     const left = head.createDiv({cls:"sj-h-actions"});
-    left.createEl("h2",{text:this.month.slice(0,4)+" 年 "+Number(this.month.slice(5))+" 月"});
+    left.createEl("h2",{text:t(this.month.slice(0,4)+" 年 "+Number(this.month.slice(5))+" 月",reportMonthLabel(Number(this.month.slice(5)))+" "+this.month.slice(0,4))});
     const shift = dir => {
       this.month = first.clone().add(dir,"months").format(dayFormat).slice(0,7);
       this.refresh();
     };
-    habitArrow(left,"上个月",-1,() => shift(-1),start <= "1900-01-01");
-    habitArrow(left,"下个月",1,() => shift(1),current);
+    habitArrow(left,t("上个月","Previous month"),-1,() => shift(-1),start <= "1900-01-01");
+    habitArrow(left,t("下个月","Next month"),1,() => shift(1),current);
     if (!current || date !== this.today) {
-      habitButton(left,"今天",null,() => this.system.selectDay(this.today),"sj-h-reset");
+      habitButton(left,t("今天","Today"),null,() => this.system.selectDay(this.today),"sj-h-reset");
     }
     this.picker(head);
 
     const summary = page.createDiv({cls:"sj-h-summary"});
     const stats = checkinStats(goals,start,end);
-    summary.createSpan({text:current ? "本月已完成" : "已完成"});
-    summary.createEl("b",{text:stats.done+" / "+stats.planned+" 次"});
-    summary.createSpan({text:"全勤"});
-    summary.createEl("b",{text:stats.fullDays+" 天"});
-    summary.createSpan({text:current ? "月内连续" : "月末连续"});
-    summary.createEl("b",{text:stats.current+" 天"});
-    summary.title = "仅统计截至今天的计划。计划日完成任一项即延续，休息日跳过。";
+    summary.createSpan({text:current ? t("本月已完成","Done this month") : t("已完成","Done")});
+    summary.createEl("b",{text:stats.done+" / "+stats.planned+t(" 次","")});
+    summary.createSpan({text:t("全勤","Perfect days")});
+    summary.createEl("b",{text:reportDays(stats.fullDays)});
+    summary.createSpan({text:current ? t("月内连续","Streak this month") : t("月末连续","Month-end streak")});
+    summary.createEl("b",{text:reportDays(stats.current)});
+    summary.title = t("仅统计截至今天的计划。计划日完成任一项即延续，休息日跳过。","Includes plans through today. Complete any goal on a scheduled day to keep the streak. Rest days are skipped.");
 
     const calendar = page.createDiv({cls:"sj-h-calendar"});
     const names = calendar.createDiv({cls:"sj-h-weeks"});
-    for (const day of HABIT_DAYS) names.createSpan({text:"周"+day});
+    for (let i=0;i<7;i++) names.createSpan({text:weekdayLabel(i)});
     const grid = calendar.createDiv({cls:"sj-h-dates"});
     const pad = first.isoWeekday()-1;
     const total = Math.ceil((pad+count)/7)*7;
@@ -2915,9 +3251,12 @@ class CheckinReportView extends ItemView {
       const future = d > this.today;
       const planned = goals.filter(goal => checkinDue(goal,d));
       const done = future ? [] : planned.filter(goal => goal.checks.includes(d));
-      const text = !planned.length ? "无计划" : future ? "计划 "+planned.length+" 项" : "已完成 "+done.length+" / "+planned.length+" 项";
+      const text = !planned.length ? t("无计划","Nothing scheduled") : future ?
+        t("计划 "+planned.length+" 项",planned.length+" scheduled") :
+        t("已完成 "+done.length+" / "+planned.length+" 项",done.length+" / "+planned.length+" done");
       const label = d+" · "+text;
       const cell = grid.createDiv({cls:"sj-m-day"});
+      cell.dataset.date = d;
       const tile = habitButton(cell,label,null,() => this.system.side("checkin",d),"sj-h-date",true);
       if (future) cell.addClass("is-upcoming");
       tile.dataset.date = d;
@@ -2928,7 +3267,7 @@ class CheckinReportView extends ItemView {
       const top = tile.createSpan({cls:"sj-h-daynum"});
       top.createSpan({text:number});
       if (planned.length) {
-        if (future) top.createEl("small",{text:planned.length+" 项"});
+        if (future) top.createEl("small",{text:t(planned.length+" 项",String(planned.length))});
         else if (done.length === planned.length) habitIcon(top,"check");
         else top.createEl("small",{text:done.length+"/"+planned.length});
         boards.push(createMagnetBoard(cell,planned,d,Math.floor(i/7),this));
@@ -2952,17 +3291,17 @@ class CheckinReportView extends ItemView {
       this.calendarObserver.observe(this.contentEl);
     }
     const legend = page.createDiv({cls:"sj-h-key"});
-    legend.createSpan({cls:"sj-h-tip",text:"点日期看清单，点贴纸打卡"+(this.goalId ? "" : "，在格内拖动摆放")});
-    legend.createSpan({text:"灰色待完成 · 彩色已打卡"});
+    legend.createSpan({cls:"sj-h-tip",text:t("点日期看清单 · 点贴纸打卡 · 拖动改期 · 右键删除单次","Click a date for its list · Click a sticker to check in · Drag to reschedule · Right-click to remove")});
+    legend.createSpan({text:t("灰色待完成 · 彩色已打卡","Gray means pending · Color means done")});
     if (this.system.goals.length) this.lanes(page,start,end,true);
   }
 
   lanes(page,start,end,monthly) {
     const head = page.createDiv({cls:"sj-h-row sj-h-lanehead"});
     const heading = head.createDiv({cls:"sj-h-actions"});
-    heading.createEl("h3",{text:monthly ? "我的冰箱贴" : "目标对比"});
-    if (this.goalId) habitButton(head,"清除筛选","x",() => { this.goalId=""; this.refresh(); });
-    else habitButton(head,"添加目标","plus",() => this.system.addGoal(),"sj-h-add");
+    heading.createEl("h3",{text:monthly ? t("我的冰箱贴","My stickers") : t("目标对比","Compare goals")});
+    if (this.goalId) habitButton(head,t("清除筛选","Clear filter"),"x",() => { this.goalId=""; this.refresh(); });
+    else habitButton(head,t("添加目标","Add goal"),"plus",() => this.system.addGoal(),"sj-h-add");
     const rows = this.system.goals.map(g => {
       const s = checkinStats([g],start,end);
       return {g,s};
@@ -2971,11 +3310,11 @@ class CheckinReportView extends ItemView {
       rows.sort((a,b) => b.s.done - a.s.done);
       const pending = rows.filter(({g,s}) => !g.archived && s.done<s.planned && (!this.goalId || this.goalId===g.id));
       const missed = pending.reduce((n,{s}) => n+s.planned-s.done,0);
-      if (missed) heading.createSpan({text:pending.length+" 个目标待跟进 · 共 "+missed+" 次未完成"});
+      if (missed) heading.createSpan({text:t(pending.length+" 个目标待跟进 · 共 "+missed+" 次未完成",reportCount(pending.length,"goal")+" · "+reportCount(missed,"missed check-in"))});
     }
     const list = page.createDiv({cls:monthly ? "sj-m-key" : "sj-h-lanes"});
     for (const {g,s} of rows) {
-      const label = g.name+" · "+s.done+" / "+s.planned+" 次 · "+(this.goalId===g.id ? "取消筛选" : "只看此目标");
+      const label = g.name+" · "+s.done+" / "+s.planned+t(" 次 · "," · ")+(this.goalId===g.id ? t("取消筛选","Clear filter") : t("只看此目标","Show only this goal"));
       const row = habitButton(list,label,null,() => {
         this.goalId = this.goalId===g.id ? "" : g.id;
         this.refresh();
@@ -2984,7 +3323,7 @@ class CheckinReportView extends ItemView {
       row.setAttr("aria-pressed",String(this.goalId===g.id));
       const title = row.createSpan({cls:"sj-h-lanename"});
       magnetIcon(title,g.magnet);
-      title.createSpan({text:g.name+(g.archived ? " · 已归档" : "")});
+      title.createSpan({text:g.name+(g.archived ? t(" · 已归档"," · Archived") : "")});
       if (monthly) continue;
       {
         const tape = row.createSpan({cls:"sj-h-tape"});
@@ -2992,18 +3331,23 @@ class CheckinReportView extends ItemView {
           const mark = tape.createSpan();
           if (part.planned) {
             mark.style.setProperty("--amount",Math.round(part.done*100/part.planned)+"%");
-            mark.title = part.start+(part.end!==part.start ? " 至 "+part.end : "")+" · "+part.done+"/"+part.planned+" 次";
+            mark.title = part.start+(part.end!==part.start ? t(" 至 "," to ")+part.end : "")+" · "+part.done+"/"+part.planned+t(" 次","");
           } else mark.addClass("sj-h-rest");
         }
       }
       row.createSpan({text:s.done+" / "+s.planned,cls:"sj-h-numbers"});
       row.createEl("strong",{text:habitPercent(s)});
     }
-    if (!rows.length) list.createDiv({cls:"sj-h-empty",text:"这段时间没有计划中的目标。"});
+    if (!rows.length) list.createDiv({cls:"sj-h-empty",text:t("这段时间没有计划中的目标。","No goals scheduled for this period.")});
   }
 
   range(goals,today) {
-    return reportRange(this.period,this.offset,this.custom,today,goals.reduce((d,g)=>g.start<d?g.start:d,today));
+    let earliest = today;
+    for (const g of goals) {
+      if (g.start < earliest) earliest = g.start;
+      for (const [d,added] of Object.entries(g.dayOverrides || {})) if (added && d < earliest) earliest = d;
+    }
+    return reportRange(this.period,this.offset,this.custom,today,earliest);
   }
 
   review(page,goals) {
@@ -3012,14 +3356,14 @@ class CheckinReportView extends ItemView {
     const tools = page.createDiv({cls:"sj-h-row sj-h-filters"});
     const group = tools.createDiv({cls:"sj-h-actions"});
     if (this.drill.length) {
-      habitButton(group,"返回上一级","chevron-left",() => {
+      habitButton(group,t("返回上一级","Go back"),"chevron-left",() => {
         Object.assign(this,this.drill.pop());
         this.refresh();
       },"sj-h-reset");
     }
-    const range = group.createEl("select",{attr:{"aria-label":"统计周期"}});
+    const range = group.createEl("select",{attr:{"aria-label":t("统计周期","Report period")}});
     for (const period of ["周","月","季","半年","年","全部","自定义"]) {
-      range.createEl("option",{text:period.length===1 || period==="半年" ? "按"+period : period,attr:{value:period}});
+      range.createEl("option",{text:t(period.length===1 || period==="半年" ? "按"+period : period,reportPeriodName(period)),attr:{value:period}});
     }
     range.value = this.period;
     range.onchange = () => {
@@ -3031,14 +3375,14 @@ class CheckinReportView extends ItemView {
     };
     if (this.period === "自定义") {
       const dates = (this.draft || this.custom).map((value,index) => {
-        if (index) group.createSpan({text:"至"});
-        const el = group.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":index ? "截至日期":"起始日期"}});
+        if (index) group.createSpan({text:t("至","to")});
+        const el = group.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":index ? t("截至日期","End date"):t("起始日期","Start date")}});
         el.oninput = () => { this.draft = dates.map(d => d.value); };
         return el;
       });
-      habitButton(group,"应用",null,() => {
+      habitButton(group,t("应用","Apply"),null,() => {
         const [a,b] = dates.map(e => e.value);
-        if (!validCheckinDate(a) || !validCheckinDate(b) || a>b || b>this.today) throw Error("请选择截至今天的有效日期范围。");
+        if (!validCheckinDate(a) || !validCheckinDate(b) || a>b || b>this.today) throw Error(t("请选择截至今天的有效日期范围。","Choose a valid date range ending today or earlier."));
         this.drill.length = 0;
         this.custom = [a,b];
         this.draft = null;
@@ -3046,30 +3390,30 @@ class CheckinReportView extends ItemView {
       },"sj-h-reset");
     } else {
       const move = n => { this.offset += n; this.refresh(); };
-      if (this.period !== "全部") habitArrow(group,"上一期",-1,() => move(-1),start <= "1900-01-01");
+      if (this.period !== "全部") habitArrow(group,t("上一期","Previous period"),-1,() => move(-1),start <= "1900-01-01");
       group.createSpan({cls:"sj-h-datelabel",text:start===end ? start : start+" — "+(start.slice(0,4)===end.slice(0,4) ? end.slice(5) : end)});
-      if (this.period !== "全部") habitArrow(group,"下一期",1,() => move(1),!this.offset);
+      if (this.period !== "全部") habitArrow(group,t("下一期","Next period"),1,() => move(1),!this.offset);
     }
     this.picker(tools);
     const stats = checkinStats(goals,start,end);
     const byDay = stats.days;
     const summary = page.createDiv({cls:"sj-h-overview"});
     const main = summary.createDiv();
-    main.createDiv({text:"计划完成率"});
+    main.createDiv({text:t("计划完成率","Completion rate")});
     main.createEl("strong",{text:habitPercent(stats)});
-    main.createSpan({text:stats.done+" / "+stats.planned+" 次"});
+    main.createSpan({text:stats.done+" / "+stats.planned+t(" 次","")});
     const values = summary.createDiv({cls:"sj-h-totals"});
-    for (const [label,value] of [["打卡天数",stats.activeDays],["全勤",stats.fullDays],
-      [end === this.today ? "当前连续" : "期末连续",stats.current],["最长连续",stats.best]]) {
+    for (const [label,value] of [[t("打卡天数","Active days"),stats.activeDays],[t("全勤","Perfect days"),stats.fullDays],
+      [end === this.today ? t("当前连续","Current streak") : t("期末连续","Ending streak"),stats.current],[t("最长连续","Best streak"),stats.best]]) {
       const item = values.createDiv();
       item.createSpan({text:label});
-      item.createEl("b",{text:value+" 天"});
+      item.createEl("b",{text:reportDays(value)});
     }
-    summary.title = "按计划日统计，完成任意一项即可延续。未安排的日期不计入分母，也不会打断连续天数。";
+    summary.title = t("按计划日统计，完成任意一项即可延续。未安排的日期不计入分母，也不会打断连续天数。","Complete any goal on a scheduled day to keep your streak. Unscheduled days do not affect the rate or break a streak.");
     if (stats.planned) {
       this.plot(page,byDay);
       if (byDay.length>31) this.heatmap(page,byDay);
-    } else page.createDiv({cls:"sj-h-empty",text:"这段时间还没有打卡计划。"});
+    } else page.createDiv({cls:"sj-h-empty",text:t("这段时间还没有打卡计划。","No check-ins scheduled for this period.")});
     if (this.system.goals.length) this.lanes(page,start,end,false);
   }
 
@@ -3080,18 +3424,18 @@ class CheckinReportView extends ItemView {
     const rate = this.metric === "rate";
     const max = rate ? 100 : Math.max(1,...buckets.map(p => p.done));
     const group = head.createDiv({cls:"sj-h-actions"});
-    group.createEl("h3",{text:"打卡趋势"});
-    habitTabs(group,[["rate","完成率"],["count","次数"]],this.metric,metric => {
+    group.createEl("h3",{text:t("打卡趋势","Check-in trends")});
+    habitTabs(group,[["rate",t("完成率","Rate")],["count",t("次数","Count")]],this.metric,metric => {
       this.metric = metric;
       this.refresh();
     });
-    const hint = "按"+unit+"统计 · 不计休息日";
+    const hint = reportInterval(unit)+t(" · 不计休息日"," · Excludes rest days");
     const info = head.createSpan({text:hint});
     const area = box.createDiv({cls:"sj-h-plotarea"});
     for (const n of new Set([max,Math.round(max/2),0])) {
       const line = area.createDiv({cls:"sj-h-guide"});
       line.style.bottom = 100*n/max+"%";
-      line.createSpan({text:n+(rate ? "%" : " 次")});
+      line.createSpan({text:n+(rate ? "%" : t(" 次",""))});
     }
     const svg = (parent,tag,params) => {
       const node = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg",tag);
@@ -3111,8 +3455,8 @@ class CheckinReportView extends ItemView {
     };
     const stride = Math.ceil(buckets.length/6);
     buckets.forEach((p,i) => {
-      const text = (p.start===p.end ? p.start : p.start+" 至 "+p.end)+" · "+
-        (p.planned ? p.done+"/"+p.planned+" 次 · "+habitPercent(p) : "休息日");
+      const text = (p.start===p.end ? p.start : p.start+t(" 至 "," to ")+p.end)+" · "+
+        (p.planned ? p.done+"/"+p.planned+t(" 次 · "," · ")+habitPercent(p) : t("休息日","Rest day"));
       const item = habitButton(area,text,null,() => {
         if (unit==="天") return this.system.side("checkin",p.start);
         this.drill.push({period:this.period,offset:this.offset,custom:this.custom,draft:this.draft});
@@ -3129,7 +3473,7 @@ class CheckinReportView extends ItemView {
       item.onfocus = item.onmouseenter = () => info.setText(text);
       item.onblur = item.onmouseleave = () => info.setText(hint);
       if (i%stride===0) item.createSpan({text:unit==="年" ? p.start.slice(0,4) : unit==="月" ?
-        Number(p.start.slice(5,7))+"月" : p.start.slice(5).replace("-","/")});
+        reportMonthLabel(Number(p.start.slice(5,7))) : p.start.slice(5).replace("-","/")});
     });
     finish();
   }
@@ -3137,14 +3481,14 @@ class CheckinReportView extends ItemView {
   heatmap(page,days) {
     const slice = days.slice(-366);
     const header = page.createDiv({cls:"sj-h-row sj-h-heathead"});
-    header.createEl("h3",{text:"打卡热力图"});
-    const hint = (days.length>slice.length ? "最近 366 天 · " : "")+"颜色越深，完成率越高";
+    header.createEl("h3",{text:t("打卡热力图","Check-in heatmap")});
+    const hint = (days.length>slice.length ? t("最近 366 天 · ","Last 366 days · ") : "")+t("颜色越深，完成率越高","Darker colors mean higher completion");
     const info = header.createSpan({text:hint});
     const pad = moment(slice[0].date,dayFormat).isoWeekday()-1;
     const weeks = Math.ceil((slice.length+pad)/7);
     const map = page.createDiv({cls:"sj-h-map"});
     const labels = map.createDiv({cls:"sj-h-weeklabels"});
-    for (const day of HABIT_DAYS) labels.createSpan({text:day});
+    for (let i=0;i<7;i++) labels.createSpan({text:weekdayLabel(i,true)});
     const scroll = map.createDiv({cls:"sj-h-mapscroll"});
     const table = scroll.createDiv();
     table.style.setProperty("--weeks",String(weeks));
@@ -3156,14 +3500,14 @@ class CheckinReportView extends ItemView {
       const tick = axis.createSpan();
       if (weeks<=16) tick.setText(date.slice(5).replace("-","/"));
       else if (i-last >= 3 && i<weeks-1 && (!i || Number(date.slice(8))<=7)) {
-        tick.setText(Number(date.slice(5,7))+"月");
+        tick.setText(reportMonthLabel(Number(date.slice(5,7))));
         last = i;
       }
     }
     const grid = table.createDiv({cls:"sj-h-heat"});
     for (let i=0;i<pad;i++) grid.createSpan();
     const cells = slice.map(d => {
-      const text = d.date+" · "+(d.planned ? d.done+"/"+d.planned+" 次 · "+habitPercent(d) : "休息日");
+      const text = d.date+" · "+(d.planned ? d.done+"/"+d.planned+t(" 次 · "," · ")+habitPercent(d) : t("休息日","Rest day"));
       const b = habitButton(grid,text,null,() => this.system.side("checkin",d.date),"sj-h-tile",true);
       b.onfocus = b.onmouseenter = () => info.setText(text);
       b.onblur = b.onmouseleave = () => info.setText(hint);
@@ -3192,24 +3536,30 @@ class CheckinSideView extends ItemView {
     this.mode = "list";
   }
   getViewType() { return CHECKIN_SIDE; }
-  getDisplayText() { return "打卡与速记"; }
+  getDisplayText() { return t("打卡与速记","Check-ins and quick capture"); }
   getIcon() { return "list-checks"; }
 
   async onOpen() {
-    const plugin = this.system.plugin;
     await this.system.ready;
+    this.renderLanguage();
+  }
+  renderLanguage() {
+    const plugin = this.system.plugin;
+    if (this.recentUpdates) plugin.panels.delete(this.recentUpdates);
+    this.composer?.dispose();
+    this.composer = this.recent = null;
     this.contentEl.empty();
     this.contentEl.addClass("sj-h-side");
     const root = this.contentEl.createDiv({cls:"sj-root sj-h-sidebody"});
     const header = root.createDiv({cls:"sj-h-row"});
     const tabs = header.createDiv({cls:"sj-h-tabs"});
     this.tabs = {
-      checkin:habitButton(tabs,"打卡","list-checks",() => this.showTab("checkin")),
-      quick:habitButton(tabs,"速记","square-pen",() => this.showTab("quick"))
+      checkin:habitButton(tabs,t("打卡","Check-ins"),"list-checks",() => this.showTab("checkin")),
+      quick:habitButton(tabs,t("速记","Quick capture"),"square-pen",() => this.showTab("quick"))
     };
     this.tools = header.createDiv({cls:"sj-h-actions"});
-    habitButton(this.tools,"新建目标","plus",() => this.system.addGoal(),"sj-h-icon",true);
-    habitButton(this.tools,"管理目标","settings-2",() => this.system.manage(),"sj-h-icon",true);
+    habitButton(this.tools,t("新建目标","New goal"),"plus",() => this.system.addGoal(),"sj-h-icon",true);
+    habitButton(this.tools,t("管理目标","Manage goals"),"settings-2",() => this.system.manage(),"sj-h-icon",true);
     this.body = root.createDiv();
     this.quick = root.createDiv({cls:"sj-h-quick"});
     this.recentUpdates = {refresh:() => { if (this.tab === "quick") this.renderRecent(); }};
@@ -3234,12 +3584,12 @@ class CheckinSideView extends ItemView {
     if (this.tab === "checkin") return this.refresh();
     if (!this.composer) {
       this.composer = composer(this.system.plugin,this.quick,() => {
-        new Notice("已记入今日日记",1800);
+        new Notice(t("已记入今日日记","Saved to today’s daily note"),1800);
         if (this.tab === "quick") this.composer?.area.focus();
       },"home");
       const title = this.quick.createDiv({cls:"sj-h-row sj-h-caption"});
-      title.createEl("strong",{text:"最近记录"});
-      button(title,"回顾速记",() => this.system.history(),{cls:"sj-h-button",icon:"history"});
+      title.createEl("strong",{text:t("最近记录","Recent captures")});
+      button(title,t("回顾速记","History"),() => this.system.history(),{cls:"sj-h-button",icon:"history"});
       this.recent = this.quick.createDiv();
     }
     this.renderRecent();
@@ -3259,11 +3609,11 @@ class CheckinSideView extends ItemView {
           item.file.path + (item.id ? "#^"+item.id : ""),"",true),{cls:"sj-h-button sj-h-record"});
         const text = plainExcerpt(item.text);
         row.createSpan({text:text.slice(0,180)});
-        row.setAttr("aria-label","打开记录 " + label + " " + text.slice(0,60));
+        row.setAttr("aria-label",t("打开记录 ","Open capture ") + label + " " + text.slice(0,60));
         if (++count === 6) return;
       }
     }
-    if (!count) this.recent.createDiv({cls:"sj-h-empty",text:plugin.ready ? "写下第一条速记后，会在这里看到它。" : "正在读取日记…"});
+    if (!count) this.recent.createDiv({cls:"sj-h-empty",text:plugin.ready ? t("写下第一条速记后，会在这里看到它。","Your first capture will appear here.") : t("正在读取日记…","Loading daily notes…")});
   }
 
   onDayChanged() { this.refresh(); }
@@ -3292,70 +3642,78 @@ class CheckinSideView extends ItemView {
     const week = checkinStats(system.goals,monday,last);
     const counts = days.map((day,i) => week.days[i]?.planned ?? system.goals.filter(g => checkinDue(g,day)).length);
     const planned = system.goals.filter(g => checkinDue(g,date));
-    const resting = system.goals.filter(g => checkinPeriod(g,date)?.cycle && !checkinDue(g,date));
+    const resting = system.goals.filter(g => checkinPeriod(g,date)?.cycle && g.dayOverrides?.[date] === undefined && !checkinDue(g,date));
     const pending = planned.filter(g => !g.checks.includes(date));
     const done = planned.length - pending.length;
     const current = date === today;
-    const label = current ? "今天" : date === habitShift(today,-1) ? "昨天" : "周"+HABIT_DAYS[days.indexOf(date)];
+    const label = current ? t("今天","Today") : date === habitShift(today,-1) ? t("昨天","Yesterday") : weekdayLabel(days.indexOf(date));
     const top = body.createDiv({cls:"sj-h-dayhead"});
     const ring = top.createDiv({cls:"sj-h-ring"});
     ring.style.setProperty("--sweep",(planned.length ? 100*done/planned.length : 0)+"%");
     if (future && planned.length) habitIcon(ring,"calendar-days");
-    else ring.createSpan({text:planned.length ? done+"/"+planned.length : resting.length ? "休" : "—"});
+    else ring.createSpan({text:planned.length ? done+"/"+planned.length : resting.length ? t("休","Rest") : "—"});
     const heading = top.createDiv();
-    const full = (date.slice(0,4) !== today.slice(0,4) ? date.slice(0,4)+"年" : "") + habitMD(date);
+    const year = date.slice(0,4) !== today.slice(0,4) ? date.slice(0,4) : "";
+    const full = t((year ? year+"年" : "") + habitMD(date),habitMD(date)+(year ? ", "+year : ""));
     heading.createDiv({text:label+" · "+full});
-    heading.createEl("strong",{text:pending.length ? (future ? "计划 " : current ? "还剩 " : "可补打 ")+pending.length+" 项" :
-      planned.length ? "全部完成" : resting.length ? "休息日" : system.goals.length ? "没有安排" : "还没有目标"});
-    if (!current) habitButton(top,"回今天",null,() => this.choose(today),"sj-h-reset");
+    heading.createEl("strong",{text:pending.length ? t((future ? "计划 " : current ? "还剩 " : "可补打 ")+pending.length+" 项",
+      pending.length+(future ? " scheduled" : current ? " left" : " to catch up on")) :
+      planned.length ? t("全部完成","All done") : resting.length ? t("休息日","Rest day") : system.goals.length ? t("没有安排","Nothing scheduled") : t("还没有目标","No goals yet")});
+    if (!current) habitButton(top,t("回今天","Today"),null,() => this.choose(today),"sj-h-reset");
 
     const nav = body.createDiv({cls:"sj-h-weeknav"});
-    habitArrow(nav,"上一周",-1,() => this.choose(habitShift(date,-7)),monday <= "1900-01-01");
+    habitArrow(nav,t("上一周","Previous week"),-1,() => this.choose(habitShift(date,-7)),monday <= "1900-01-01");
     const strip = nav.createDiv({cls:"sj-h-seven"});
     days.forEach((day,i) => {
       const item = habitButton(strip,day,null,() => this.choose(day),"sj-h-weekday",true);
-      item.createSpan({text:HABIT_DAYS[i]});
+      item.createSpan({text:weekdayLabel(i,true)});
       item.createEl("b",{text:String(Number(day.slice(8)))});
       const stats = week.days[i];
       const state = !counts[i] ? "" : day > today ? "planned" : stats.done === stats.planned ? "full" : stats.done ? "some" : day < today ? "miss" : "";
       item.createEl("i",{cls:state ? "sj-h-"+state : ""});
       item.setAttr("aria-pressed",String(day === date));
       if (day === today) item.setAttr("aria-current","date");
-      if (stats?.planned) item.title = day+" · 已完成 "+stats.done+" / "+stats.planned;
-      else if (counts[i]) item.title = day+" · 计划 "+counts[i]+" 项";
+      if (stats?.planned) item.title = day+t(" · 已完成 "," · Done ")+stats.done+" / "+stats.planned;
+      else if (counts[i]) item.title = t(day+" · 计划 "+counts[i]+" 项",day+" · "+counts[i]+" scheduled");
     });
     const next = habitShift(date,7);
-    habitArrow(nav,"下一周",1,() => this.choose(next > limit ? limit : next),last >= limit);
+    habitArrow(nav,t("下一周","Next week"),1,() => this.choose(next > limit ? limit : next),last >= limit);
     if (!system.goals.length) {
       const invite = body.createDiv({cls:"sj-h-empty"});
-      invite.createDiv({text:"添加一个目标，可以按周重复，也可以按天循环。"});
-      habitButton(invite,"新建目标","plus",() => system.addGoal(),"sj-h-primary");
+      invite.createDiv({text:t("添加一个目标，可以按周重复，也可以按天循环。","Add a goal with a weekly or repeating schedule.")});
+      habitButton(invite,t("新建目标","New goal"),"plus",() => system.addGoal(),"sj-h-primary");
       return;
     }
     const list = this.mode === "list";
     const toolbar = body.createDiv({cls:"sj-h-row sj-h-sideheading"});
-    toolbar.createEl("strong",{text:list ? (future ? "计划清单" : current ? "今日清单" : "当日清单") : habitMD(monday)+" – "+habitMD(last)});
-    habitButton(toolbar,list ? "周格" : "清单",list ? "grid-2x2" : "list-checks",() => {
+    toolbar.createEl("strong",{text:list ? (future ? t("计划清单","Scheduled") : current ? t("今日清单","Today’s list") : t("当日清单","Daily list")) : habitMD(monday)+" – "+habitMD(last)});
+    habitButton(toolbar,list ? t("周格","Week") : t("清单","List"),list ? "grid-2x2" : "list-checks",() => {
       this.mode = list ? "grid" : "list";
       this.refresh();
     },"sj-h-switch");
     if (list) {
       for (const g of pending) this.mark(body,g,date,true,days);
       if (done) {
-        body.createDiv({cls:"sj-h-done",text:"已完成 · "+done});
+        body.createDiv({cls:"sj-h-done",text:t("已完成 · ","Done · ")+done});
         for (const goal of planned) if (goal.checks.includes(date)) this.mark(body,goal,date,true,days);
       }
       if (resting.length) {
-        body.createDiv({cls:"sj-h-done",text:"按计划休息 · "+resting.length});
+        body.createDiv({cls:"sj-h-done",text:t("按计划休息 · ","Resting · ")+resting.length});
         for (const goal of resting) {
           const cycle = checkinPeriod(goal,date).cycle;
-          const until = cycle.active+cycle.rest-cycleOffset(cycle,date);
+          let until = cycle.active+cycle.rest-cycleOffset(cycle,date);
+          if (current && goal.dayOverrides) {
+            // A moved or skipped sticker may change the next date the sidebar promises.
+            until = 1;
+            while (habitShift(date,until) <= limit && !checkinDue(goal,habitShift(date,until))) until++;
+            if (habitShift(date,until) > limit) until = 0;
+          }
           const row = body.createDiv({cls:future ? "sj-cycle-rest is-upcoming" : "sj-cycle-rest"});
           magnetIcon(row,goal.magnet);
           row.createSpan({text:goal.name});
-          row.createEl("small",{text:!current ? "休息" : until===1 ? "明天继续" : until+" 天后继续"});
+          row.createEl("small",{text:!current || !until ? t("休息","Rest") : until===1 ? t("明天继续","Back tomorrow") : t(until+" 天后继续","Back in "+until+" days")});
         }
-      } else if (!planned.length) body.createDiv({cls:"sj-h-empty",text:"这一天没有计划打卡的目标。"});
+      } else if (!planned.length) body.createDiv({cls:"sj-h-empty",text:t("这一天没有计划打卡的目标。","No goals scheduled for this day.")});
     } else {
       const goals = system.goals.filter(g => days.some(d => checkinDue(g,d)));
       for (const goal of goals) {
@@ -3363,29 +3721,30 @@ class CheckinSideView extends ItemView {
         row.style.setProperty("--habit",habitColor(system,goal));
         const name = row.createSpan({cls:"sj-h-lanename"});
         magnetIcon(name,goal.magnet);
-        name.createSpan({text:goal.name+(goal.archived ? " · 已归档" : "")});
+        name.createSpan({text:goal.name+(goal.archived ? t(" · 已归档"," · Archived") : "")});
         const grid = row.createDiv({cls:"sj-h-seven"});
         for (const day of days) this.mark(grid,goal,day,false,days);
       }
-      if (!goals.length) body.createDiv({cls:"sj-h-empty",text:"这一周没有安排。"});
+      if (!goals.length) body.createDiv({cls:"sj-h-empty",text:t("这一周没有安排。","Nothing scheduled this week.")});
     }
     const caption = body.createDiv({cls:"sj-h-weekstats"});
     const line = caption.createDiv({cls:"sj-h-row"});
     const footer = body.createDiv({cls:"sj-h-footer"});
     if (future) {
       line.createEl("strong",{text:habitMD(monday)+" – "+habitMD(last)});
-      line.createSpan({text:"计划 "+counts.reduce((a,b)=>a+b,0)+" 次 · "+counts.filter(Boolean).length+" 天"});
+      const plannedCount=counts.reduce((a,b)=>a+b,0), activeCount=counts.filter(Boolean).length;
+      line.createSpan({text:t("计划 "+plannedCount+" 次 · "+activeCount+" 天",plannedCount+" scheduled · "+reportDays(activeCount))});
     } else {
-      line.createEl("strong",{text:(last >= today ? "本周" : "该周")+"完成率"});
-      line.createSpan({text:week.done+" / "+week.planned+" 次 · "+habitPercent(week)});
+      line.createEl("strong",{text:t((last >= today ? "本周" : "该周")+"完成率",last >= today ? "This week" : "Weekly rate")});
+      line.createSpan({text:week.done+" / "+week.planned+t(" 次 · "," · ")+habitPercent(week)});
       const track = caption.createDiv({cls:"sj-h-track"});
       track.createSpan().style.width = week.planned ? habitPercent(week) : "0%";
-      caption.createSpan({text:"全勤 "+week.fullDays+" 天 · 最长连续 "+week.best+" 天"});
-      const write = habitButton(footer,"写入"+(current ? "今日" : full)+"日记","notebook-pen",() => system.writeDay(date),"sj-h-write");
+      caption.createSpan({text:t("全勤 "+week.fullDays+" 天 · 最长连续 "+week.best+" 天",reportCount(week.fullDays,"perfect day")+" · Best streak "+reportDays(week.best))});
+      const write = habitButton(footer,t("写入"+(current ? "今日" : full)+"日记",current ? "Write to today’s note" : "Write to "+full+" note"),"notebook-pen",() => system.writeDay(date),"sj-h-write");
       write.disabled = !planned.length;
-      write.title = write.disabled ? "所选日期没有计划" : "更新 "+date+" 的打卡摘要，重复写入会覆盖原摘要。";
+      write.title = write.disabled ? t("所选日期没有计划","Nothing scheduled on this date") : t("更新 "+date+" 的打卡摘要，重复写入会覆盖原摘要。","Save the check-in summary for "+date+". This replaces any previous summary.");
     }
-    habitButton(footer,"查看报表","arrow-up-right",() => system.report("checkin"));
+    habitButton(footer,t("查看报表","Reports"),"arrow-up-right",() => system.report("checkin"));
     this.contentEl.scrollTop = scroll;
     restoreHabitFocus(body,focus);
   }
@@ -3394,7 +3753,7 @@ class CheckinSideView extends ItemView {
     const due = checkinDue(goal,date);
     const done = goal.checks.includes(date);
     const today = checkinToday();
-    const verb = !due ? "非计划日" : date > today ? "尚未到期" : done ? "取消打卡" : date < today ? "补打卡" : "打卡";
+    const verb = !due ? t("非计划日","Not scheduled") : date > today ? t("尚未到期","Upcoming") : done ? t("取消打卡","Undo check-in") : date < today ? t("补打卡","Log past check-in") : t("打卡","Check in");
     const title = date+" · "+goal.name+" · "+verb;
     const toggle = event => {
       if (event.detail>1) return;
@@ -3409,13 +3768,14 @@ class CheckinSideView extends ItemView {
       const name = item.createSpan();
       name.createEl("b",{text:goal.name});
       const plan = checkinPeriod(goal,date);
-      const frequency = goal.archived ? "已归档" : plan?.cycle || plan?.days.length ? checkinFrequency(plan.days,plan.cycle) : "原计划";
+      const frequency = goal.archived ? t("已归档","Archived") : goal.dayOverrides?.[date] ? t("单次安排","One-time plan") :
+        plan?.cycle || plan?.days.length ? checkinFrequency(plan.days,plan.cycle) : t("原计划","Original plan");
       if (date > today) {
         name.createEl("small",{text:frequency});
         return;
       }
       const week = checkinStats([goal],days[0],days.at(-1));
-      name.createEl("small",{text:frequency+(days.at(-1) >= today ? " · 本周 " : " · 该周 ")+week.done+" / "+week.planned+" 次"});
+      name.createEl("small",{text:frequency+(days.at(-1) >= today ? t(" · 本周 "," · This week ") : t(" · 该周 "," · Week "))+week.done+" / "+week.planned+t(" 次","")});
       const check = item.createSpan({cls:"sj-h-check"});
       if (done) habitIcon(check,"check");
     } else {
@@ -3440,17 +3800,26 @@ class JournalHistory extends ItemView {
     this.showDone = false;
   }
   getViewType() { return HISTORY_VIEW; }
-  getDisplayText() { return "速记回顾"; }
+  getDisplayText() { return t("速记回顾","Capture history"); }
   getIcon() { return "history"; }
   async onOpen() {
     this.plugin.panels.add(this);
+    this.renderLanguage();
+    this.registerInterval(window.setInterval(() => {
+      if (this.today !== moment().format(dayFormat)) this.refresh();
+    },60000));
+  }
+  renderLanguage() {
+    const searchValue = this.search?.value ?? this.query;
+    const showHeat = this.heat && !this.heat.hidden;
+    const scroll = this.contentEl.scrollTop;
     this.contentEl.addClass("sj-history-view");
     this.contentEl.empty();
     const root = this.root = this.contentEl.createDiv({cls:"sj-root sj-history"});
     const header = root.createDiv({cls:"sj-history-bar"});
-    const modes = header.createEl("nav",{cls:"sj-history-modes",attr:{"aria-label":"速记回顾"}});
+    const modes = header.createEl("nav",{cls:"sj-history-modes",attr:{"aria-label":t("速记回顾","Capture history")}});
     this.modeButtons = new Map();
-    for (const [mode,label,icon] of [["记录","速记","history"],["问题","问题","lightbulb"],["项目","项目","layers"]]) {
+    for (const [mode,label,icon] of [["记录",t("速记","Captures"),"history"],["问题",t("问题","Questions"),"lightbulb"],["项目",t("项目","Projects"),"layers"]]) {
       this.modeButtons.set(mode,button(modes,label,() => {
         this.mode = mode;
         this.query = "";
@@ -3461,34 +3830,34 @@ class JournalHistory extends ItemView {
     }
 
     const actions = header.createDiv({cls:"sj-history-modes"});
-    const calendar = button(actions,"记录日历",() => {
+    const calendar = button(actions,t("记录日历","Capture calendar"),() => {
       this.heat.hidden = !this.heat.hidden;
       calendar.setAttr("aria-expanded",String(!this.heat.hidden));
       if (!this.heat.hidden) this.drawHeat();
     },{icon:"calendar-days",iconOnly:true});
-    button(actions,"翻一条旧记",() => this.reopenRecord(),{icon:"shuffle",iconOnly:true});
-    button(actions,"写速记",() => this.system.side("quick"),{icon:"square-pen"});
+    button(actions,t("翻一条旧记","Revisit a random capture"),() => this.reopenRecord(),{icon:"shuffle",iconOnly:true});
+    button(actions,t("写速记","Quick capture"),() => this.system.side("quick"),{icon:"square-pen"});
     this.heat = root.createDiv({cls:"sj-calendar"});
-    this.heat.hidden = true;
+    this.heat.hidden = !showHeat;
+    calendar.setAttr("aria-expanded",String(!this.heat.hidden));
     const stream = root.createDiv({cls:"sj-stream"});
     const feedHead = stream.createDiv({cls:"sj-feedhead"});
-    this.tabs = feedHead.createDiv({cls:"sj-tabs",attr:{"aria-label":"记录筛选"}});
+    this.tabs = feedHead.createDiv({cls:"sj-tabs",attr:{"aria-label":t("记录筛选","Filter captures")}});
     this.tabButtons = new Map();
     for (const name of ["全部","待办","已成笔记"]) {
-      this.tabButtons.set(name,button(this.tabs,name,() => {
+      this.tabButtons.set(name,button(this.tabs,t(name,({"全部":"All","待办":"Tasks","已成笔记":"Converted"})[name]),() => {
         this.filter = name; this.limit = 20; this.drawFeed();
       },{cls:"sj-tab"}));
     }
-    this.contextButton = button(feedHead,"新建问题",() => new SourceModal(this.plugin).open(),{icon:"plus"});
+    this.contextButton = button(feedHead,t("新建问题","New question"),() => new SourceModal(this.plugin).open(),{icon:"plus"});
     const searchWrap = feedHead.createDiv({cls:"sj-search"});
     setIcon(searchWrap.createSpan(),"search");
-    this.search = searchWrap.createEl("input",{type:"search",attr:{placeholder:"搜索记录","aria-label":"搜索速记正文"}});
+    this.search = searchWrap.createEl("input",{type:"search",attr:{placeholder:t("搜索记录","Search captures"),"aria-label":t("搜索速记正文","Search capture text")}});
     this.search.oninput = () => { this.query = this.search.value.trim().toLocaleLowerCase(); this.limit = 20; this.drawFeed(); };
     this.feed = stream.createDiv({cls:"sj-feed"});
+    this.search.value=searchValue;
     this.refresh();
-    this.registerInterval(window.setInterval(() => {
-      if (this.today !== moment().format(dayFormat)) this.refresh();
-    },60000));
+    this.contentEl.scrollTop=scroll;
   }
   async onClose() {
     this.plugin.panels.delete(this);
@@ -3521,24 +3890,24 @@ class JournalHistory extends ItemView {
     const start = moment().startOf("isoWeek").subtract(11 + this.offset, "weeks");
     const end = start.clone().add(83,"days");
     const top = this.heat.createDiv({cls:"sj-heathead"});
-    top.createSpan({cls:"sj-section-title",text:"记录日历"});
+    top.createSpan({cls:"sj-section-title",text:t("记录日历","Capture calendar")});
     const nav = top.createDiv({cls:"sj-heatnav"});
     const changeWeeks = direction => {
       this.offset += direction;
       this.day = "";
       this.refresh();
     };
-    const prev = button(nav,"更早十二周",() => changeWeeks(12),{icon:"chevron-left",iconOnly:true});
+    const prev = button(nav,t("更早十二周","Previous 12 weeks"),() => changeWeeks(12),{icon:"chevron-left",iconOnly:true});
     nav.createSpan({text:start.format("YY.MM.DD") + " – " + (end.isAfter(moment()) ? moment() : end).format("MM.DD")});
-    const next = button(nav,"更近十二周",() => changeWeeks(-12),{icon:"chevron-right",iconOnly:true});
+    const next = button(nav,t("更近十二周","Next 12 weeks"),() => changeWeeks(-12),{icon:"chevron-right",iconOnly:true});
     next.disabled = this.offset === 0;
-    prev.title = "查看前十二周";
+    prev.title = t("查看前十二周","View previous 12 weeks");
     const grid = this.heat.createDiv({cls:"sj-heat-grid"});
-    for (let d=0; d<7; d++) grid.createSpan({cls:"sj-weekday",text:["一","","三","","五","","日"][d]});
+    for (let d=0; d<7; d++) grid.createSpan({cls:"sj-weekday",text:d%2 ? "" : weekdayLabel(d,true)});
     for (let i=0; i<84; i++) {
       const date = start.clone().add(i,"days").format(dayFormat);
       const n = counts.get(date) || 0;
-      const label = date + " · " + n + " 条";
+      const label = date + " · " + t(n + " 条",reportCount(n,"capture"));
       const cell = grid.createEl("button",{cls:"sj-cell", attr:{type:"button",title:label,"aria-label":label,"aria-pressed":String(this.day === date)}});
       cell.dataset.level = n === 0 ? 0 : n === 1 ? 1 : n < 4 ? 2 : n < 7 ? 3 : 4;
       cell.classList.toggle("is-today",date === this.today);
@@ -3554,9 +3923,9 @@ class JournalHistory extends ItemView {
       };
     }
     const info = this.heat.createDiv({cls:"sj-legend"});
-    info.createSpan({text:"少"});
+    info.createSpan({text:t("少","Less")});
     for (let i=0;i<5;i++) info.createSpan({cls:"sj-swatch"}).dataset.level = i;
-    info.createSpan({text:"多"});
+    info.createSpan({text:t("多","More")});
   }
   reopenRecord() {
     const older = this.entries.filter(r => r.day < this.today);
@@ -3587,21 +3956,21 @@ class JournalHistory extends ItemView {
     const pages = [...this.plugin.contexts.values()].filter(p => p.kind === this.mode &&
       [p.file.basename,p.text,...(this.quotedText.get(p.file.path) || [])].some(text => text.toLocaleLowerCase().includes(this.query)));
     pages.sort((a,b) => b.file.stat.mtime - a.file.stat.mtime);
-    if (!pages.length) this.feed.createEl("p",{cls:"sj-empty",text:this.query ? "没有找到匹配的页面。" :
-      this.mode === "问题" ? "可以从一条速记中选择「引用到…」，也可以直接新建问题。" : "类型为「项目」的笔记会自动汇集到这里。"});
+    if (!pages.length) this.feed.createEl("p",{cls:"sj-empty",text:this.query ? t("没有找到匹配的页面。","No matching pages.") :
+      this.mode === "问题" ? t("可以从一条速记中选择「引用到…」，也可以直接新建问题。","Choose “Quote in…” on a capture or create a question.") : t("类型为「项目」的笔记会自动汇集到这里。","Notes with type set to project appear here.")});
     for (const page of pages.slice(0,this.limit)) {
       const card = this.feed.createEl("article",{cls:"sj-page-card"});
       button(card,page.file.basename,() => this.plugin.app.workspace.getLeaf("tab").openFile(page.file),{cls:"sj-page-title"});
       const project = page.kind === "项目";
-      if (page.latest) card.createEl("p",{cls:"sj-page-excerpt",text:(project ? "上次进展　" : "最近判断　") + plainExcerpt(page.latest)});
-      if (project && page.next) card.createEl("p",{cls:"sj-next",text:"下一步　" + page.next});
+      if (page.latest) card.createEl("p",{cls:"sj-page-excerpt",text:(project ? t("上次进展　","Last update · ") : t("最近判断　","Latest assessment · ")) + plainExcerpt(page.latest)});
+      if (project && page.next) card.createEl("p",{cls:"sj-next",text:t("下一步　","Next step · ") + page.next});
       const actions = card.createDiv({cls:"sj-actions"});
       const action = project ? "记进展" : "补判断";
-      button(actions,action,() => new ContinueModal(this.plugin,action,page).open(),{icon:"pencil"});
-      button(actions,"引用速记",() => new RecordPicker(this.plugin,page.file).open(),{icon:"quote"});
-      if (project) button(actions,"更新下一步",() => new ContinueModal(this.plugin,"更新下一步",page).open(),{icon:"arrow-right"});
+      button(actions,actionLabel(action),() => new ContinueModal(this.plugin,action,page).open(),{icon:"pencil"});
+      button(actions,t("引用速记","Quote a capture"),() => new RecordPicker(this.plugin,page.file).open(),{icon:"quote"});
+      if (project) button(actions,actionLabel("更新下一步"),() => new ContinueModal(this.plugin,"更新下一步",page).open(),{icon:"arrow-right"});
     }
-    if (pages.length > this.limit) button(this.feed,"查看更多",() => { this.limit += 20; this.drawFeed(); },{cls:"sj-more"});
+    if (pages.length > this.limit) button(this.feed,t("查看更多","Show more"),() => { this.limit += 20; this.drawFeed(); },{cls:"sj-more"});
   }
   drawFeed() {
     if (this.renderer) this.removeChild(this.renderer);
@@ -3611,7 +3980,7 @@ class JournalHistory extends ItemView {
     this.root.dataset.mode = this.mode;
     this.tabs.hidden = this.mode !== "记录";
     this.contextButton.hidden = this.mode !== "问题";
-    const searchLabel = this.mode === "记录" ? "搜索记录" : "搜索" + this.mode + "正文";
+    const searchLabel = this.mode === "记录" ? t("搜索记录","Search captures") : t("搜索" + this.mode + "正文",this.mode === "问题" ? "Search questions" : "Search projects");
     this.search.placeholder = searchLabel;
     this.search.setAttr("aria-label",searchLabel);
     if (this.mode !== "记录") {
@@ -3628,12 +3997,12 @@ class JournalHistory extends ItemView {
       const box = toggle.createEl("input",{type:"checkbox"});
       box.checked = this.showDone;
       box.onchange = () => { this.showDone = box.checked; this.drawFeed(); };
-      toggle.createSpan({text:"包括已完成"});
+      toggle.createSpan({text:t("包括已完成","Include completed")});
     }
     const list = this.entries.filter(r => (!this.day || r.day === this.day) && (!this.query || r.text.toLocaleLowerCase().includes(this.query)) &&
       (this.filter === "全部" || (this.filter === "待办" ? r.task && (!r.done || this.showDone) : this.plugin.links.has(r.id))));
     if (!list.length) {
-      const empty = !this.plugin.ready ? "正在读取日记…" : this.query ? "没有找到匹配的记录。" : this.day ? "这一天没有符合条件的记录。" : this.filter === "待办" ? "当前没有符合条件的待办。" : this.filter === "已成笔记" ? "从一条速记中选择「转笔记」，就能在这里回看。" : "第一条速记会出现在这里。";
+      const empty = !this.plugin.ready ? t("正在读取日记…","Loading daily notes…") : this.query ? t("没有找到匹配的记录。","No matching captures.") : this.day ? t("这一天没有符合条件的记录。","No matching captures for this day.") : this.filter === "待办" ? t("当前没有符合条件的待办。","No matching tasks.") : this.filter === "已成笔记" ? t("从一条速记中选择「转笔记」，就能在这里回看。","Choose “Convert to note” on a capture to see it here.") : t("第一条速记会出现在这里。","Your first capture will appear here.");
       this.feed.createEl("p",{text:empty,cls:"sj-empty"});
       return;
     }
@@ -3642,15 +4011,15 @@ class JournalHistory extends ItemView {
       if (lastDay !== item.day) {
         lastDay = item.day;
         const heading = this.feed.createDiv({cls:"sj-day"});
-        heading.createSpan({text:item.day === this.today ? "今天" : moment(item.day,dayFormat).format("M 月 D 日")});
+        heading.createSpan({text:item.day === this.today ? t("今天","Today") : uiEnglish ? habitMD(item.day) : moment(item.day,dayFormat).format("M 月 D 日")});
         heading.createEl("time",{text:item.day});
       }
       const card = this.feed.createEl("article",{cls:"sj-entry",attr:{tabindex:"-1"}});
       const meta = card.createDiv({cls:"sj-meta"});
-      meta.createEl("time",{text:item.time || "日记"});
+      meta.createEl("time",{text:item.time || t("日记","Daily note")});
       if (item.task) {
         const check = meta.createEl("label",{cls:"sj-task"});
-        const cb = check.createEl("input",{type:"checkbox",attr:{"aria-label":"完成待办"}});
+        const cb = check.createEl("input",{type:"checkbox",attr:{"aria-label":t("完成待办","Complete task")}});
         cb.checked = item.done;
         cb.onchange = async () => {
           cb.disabled = true;
@@ -3658,7 +4027,7 @@ class JournalHistory extends ItemView {
           catch (e) { cb.checked = !cb.checked; report(e); }
           finally { cb.disabled = false; }
         };
-        check.createSpan({text:item.done ? "已完成" : "待办"});
+        check.createSpan({text:item.done ? t("已完成","Done") : t("待办","To do")});
       }
       const body = card.createDiv({cls:"sj-text"});
       MarkdownRenderer.render(this.plugin.app,item.text,body,item.file.path,this.renderer).catch(report);
@@ -3667,37 +4036,53 @@ class JournalHistory extends ItemView {
         button(uses,usage.label,() => this.plugin.app.workspace.openLinkText(usage.file.path + usage.anchor,item.file.path,true),{icon:"link-2"});
       }
       const actions = card.createDiv({cls:"sj-actions"});
-      button(actions,"引用到…",() => new SourceModal(this.plugin,item).open(),{icon:"quote"});
-      button(actions,"今天再想",() => new ContinueModal(this.plugin,"今天再想",item).open(),{icon:"message-square-plus"});
+      button(actions,t("引用到…","Quote in…"),() => new SourceModal(this.plugin,item).open(),{icon:"quote"});
+      button(actions,actionLabel("今天再想"),() => new ContinueModal(this.plugin,"今天再想",item).open(),{icon:"message-square-plus"});
       const note = this.plugin.links.get(item.id);
-      if (note) button(actions,"打开笔记",() => this.plugin.app.workspace.getLeaf("tab").openFile(note),{icon:"notebook-pen"});
-      button(actions,"更多",ev => {
+      if (note) button(actions,t("打开笔记","Open note"),() => this.plugin.app.workspace.getLeaf("tab").openFile(note),{icon:"notebook-pen"});
+      button(actions,t("更多","More"),ev => {
         const menu = new Menu();
         const action = (label,icon,fn) => menu.addItem(option => option.setTitle(label).setIcon(icon).onClick(() => Promise.resolve().then(fn).catch(report)));
-        action("复制原话链接","link",async () => {
+        action(t("复制原话链接","Copy link to capture"),"link",async () => {
           const source = await this.plugin.serialize(() => this.plugin.ensureAnchor(item));
           const target = source.file.path.slice(0,-3);
-          await this.root.ownerDocument.defaultView.navigator.clipboard.writeText("[[" + target + "#^" + source.id + "|" + source.day + " 原话]]");
-          new Notice("已复制，可粘贴到任意笔记",1500);
+          await this.root.ownerDocument.defaultView.navigator.clipboard.writeText("[[" + target + "#^" + source.id + "|" + source.day + t(" 原话]]"," capture]]"));
+          new Notice(t("已复制，可粘贴到任意笔记","Link copied. Paste it into any note."),1500);
         });
-        if (!note) action("转成独立笔记","notebook-pen",() => new NoteTitle(this.plugin,item).open());
-        if (!item.task) action("转待办","list-todo",() => this.plugin.task(item,false));
-        action("编辑原话","pencil",() => new EditRecord(this.plugin,item).open());
-        action("打开原文","arrow-up-right",() => this.plugin.app.workspace.openLinkText(item.file.path + (item.id ? "#^" + item.id : ""), "", true));
+        if (!note) action(t("转成独立笔记","Convert to note"),"notebook-pen",() => new NoteTitle(this.plugin,item).open());
+        if (!item.task) action(t("转待办","Convert to task"),"list-todo",() => this.plugin.task(item,false));
+        action(t("编辑原话","Edit capture"),"pencil",() => new EditRecord(this.plugin,item).open());
+        action(t("打开原文","Open source"),"arrow-up-right",() => this.plugin.app.workspace.openLinkText(item.file.path + (item.id ? "#^" + item.id : ""), "", true));
         menu.showAtMouseEvent(ev);
       },{icon:"ellipsis"});
     }
-    if (list.length > this.limit) button(this.feed,"查看更多",() => { this.limit += 20; this.drawFeed(); },{cls:"sj-more"});
+    if (list.length > this.limit) button(this.feed,t("查看更多","Show more"),() => { this.limit += 20; this.drawFeed(); },{cls:"sj-more"});
   }
 }
+
 const BROWSER_SETTINGS = "roadmap-journal:folder-browser";
-const FILTERS = {all:"全部", pinned:"已置顶", tagged:"有标签", untagged:"无标签"};
-const SORTS = {
-  modified:"最近更新", oldest:"最早更新", created:"最新创建",
-  first:"最早创建", title:"标题 A → Z", reverse:"标题 Z → A"
+const FILTERS = {
+  get all() { return t("全部","All"); },
+  get pinned() { return t("已置顶","Pinned"); },
+  get tagged() { return t("有标签","Tagged"); },
+  get untagged() { return t("无标签","Untagged"); }
 };
-const VIEWS = {cards:"摘要卡片", compact:"紧凑列表"};
-const fileCollator = new Intl.Collator("zh-CN", {numeric:true,sensitivity:"base"});
+const SORTS = {
+  get modified() { return t("最近更新","Recent edits"); },
+  get oldest() { return t("最早更新","Oldest edits"); },
+  get created() { return t("最新创建","Newest notes"); },
+  get first() { return t("最早创建","Oldest notes"); },
+  get title() { return t("标题 A → Z","Title A → Z"); },
+  get reverse() { return t("标题 Z → A","Title Z → A"); }
+};
+const VIEWS = {
+  get cards() { return t("摘要卡片","Cards"); },
+  get compact() { return t("紧凑列表","Compact"); }
+};
+const zhFileCollator = new Intl.Collator("zh-CN", {numeric:true,sensitivity:"base"});
+const enFileCollator = new Intl.Collator("en", {numeric:true,sensitivity:"base"});
+const fileCollator = {compare:(a,b) => (uiEnglish ? enFileCollator : zhFileCollator).compare(a,b)};
+const browserNoteCount = (n,total=n) => n + t(" 篇笔记",total===1 ? " note" : " notes");
 const PAGE_SIZE = 60;
 
 function folderNotes(folder, recursive) {
@@ -3753,7 +4138,7 @@ function matchSummary(text, terms) {
 function listedDate(ms, now) {
   const date = moment(ms);
   if (date.isSame(now,"day")) return date.format("HH:mm");
-  return date.format(date.isSame(now,"year") ? "M月D日" : "YYYY/M/D");
+  return date.format(date.isSame(now,"year") ? t("M月D日","M/D") : "YYYY/M/D");
 }
 
 function notePath(folder,name) {
@@ -3764,13 +4149,13 @@ function checkNote(app,file,path = file.path) {
   checkAccess(app,path);
   if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md" ||
       file.path !== path || app.vault.getAbstractFileByPath(path) !== file) {
-    throw Error("笔记已移动或不存在，请重新选择：" + path);
+    throw Error(t("笔记已移动或不存在，请重新选择：","This note has moved or no longer exists. Select it again. ") + path);
   }
 }
 
 async function ensureAvailable(vault,path) {
   if (vault.getAbstractFileByPath(path) || await vault.adapter.exists(path)) {
-    throw Error("已有同名文件，请换个名字或文件夹：" + path);
+    throw Error(t("已有同名文件，请换个名字或文件夹：","A file with this name already exists. Choose a different name or folder. ") + path);
   }
 }
 
@@ -3781,14 +4166,14 @@ class RenameNote extends Modal {
     this.path = file.path;
   }
   onOpen() {
-    this.setTitle("重命名笔记");
+    this.setTitle(t("重命名笔记","Rename note"));
     const form = this.contentEl.createEl("form",{cls:"sj-b-dialog"});
-    const input = form.createEl("input",{type:"text",attr:{"aria-label":"笔记名称",required:"true"}});
+    const input = form.createEl("input",{type:"text",attr:{"aria-label":t("笔记名称","Note name"),required:"true"}});
     input.value = this.file.basename;
-    form.createDiv({cls:"sj-b-hint",text:"保存在原文件夹，扩展名保留为 .md"});
+    form.createDiv({cls:"sj-b-hint",text:t("保存在原文件夹，扩展名保留为 .md","The note stays in its current folder and keeps its .md extension.")});
     const foot = form.createDiv({cls:"modal-button-container"});
-    button(foot,"取消",() => this.close());
-    const save = foot.createEl("button",{text:"重命名",cls:"mod-cta",attr:{type:"submit"}});
+    button(foot,t("取消","Cancel"),() => this.close());
+    const save = foot.createEl("button",{text:t("重命名","Rename"),cls:"mod-cta",attr:{type:"submit"}});
     form.onsubmit = async e => {
       e.preventDefault();
       if (save.disabled) return;
@@ -3797,7 +4182,7 @@ class RenameNote extends Modal {
         const name = input.value.trim().replace(/\.md$/i,"").trim();
         if (!name || /[\x00-\x1f<>:"/\\|?*]|^[.]|[.]$/.test(name) ||
             /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) {
-          throw Error("请输入有效的笔记名称，不能包含路径或特殊文件名字符");
+          throw Error(t("请输入有效的笔记名称，不能包含路径或特殊文件名字符","Enter a note name without a path or special filename characters."));
         }
         checkNote(this.app,this.file,this.path);
         const next = notePath(this.file.parent,name + "." + this.file.extension);
@@ -3820,12 +4205,12 @@ class MoveNotes extends FuzzySuggestModal {
     super(browser.app);
     this.browser = browser;
     this.files = files;
-    this.setPlaceholder("把 " + files.length + " 篇笔记移动到…");
+    this.setPlaceholder(t("把 ","Move ")+browserNoteCount(files.length)+t("移动到…"," to…"));
   }
   getItems() {
     return this.app.vault.getAllFolders(true).filter(folder => !hiddenPath(this.app,folder.path) && this.files.some(file => file.parent !== folder));
   }
-  getItemText(folder) { return folder.isRoot() ? "/  根目录" : folder.path; }
+  getItemText(folder) { return folder.isRoot() ? t("/  根目录","/  Vault root") : folder.path; }
   onChooseItem(folder) {
     this.browser.moveNotes(this.files,folder).catch(report);
   }
@@ -3839,19 +4224,19 @@ class TrashNotes extends Modal {
   }
   onOpen() {
     const count = this.targets.length;
-    this.setTitle(count === 1 ? "删除这篇笔记？" : "删除这 " + count + " 篇笔记？");
+    this.setTitle(count === 1 ? t("删除这篇笔记？","Delete this note?") : t("删除这 "+count+" 篇笔记？","Delete "+count+" notes?"));
     const body = this.contentEl.createDiv({cls:"sj-b-dialog"});
     const paths = body.createDiv({cls:"sj-b-paths"});
     for (const {path} of this.targets) paths.createDiv({text:path});
-    body.createDiv({cls:"sj-b-hint",text:"笔记会移到当前仓库的 .trash 文件夹，可从那里找回。"});
+    body.createDiv({cls:"sj-b-hint",text:t("笔记会移到当前仓库的 .trash 文件夹，可从那里找回。","You can recover deleted notes from the .trash folder in this vault.")});
     const foot = body.createDiv({cls:"modal-button-container"});
-    const cancel = button(foot,"取消",() => this.close());
-    const remove = button(foot,"移到回收站",async () => {
+    const cancel = button(foot,t("取消","Cancel"),() => this.close());
+    const remove = button(foot,t("移到回收站","Move to trash"),async () => {
       for (const {file,path} of this.targets) checkNote(this.app,file,path);
       this.close();
-      await this.browser.runBatch(this.targets,"移到回收站",({file}) => this.app.vault.trash(file,false));
+      await this.browser.runBatch(this.targets,t("移到回收站"," to the trash"),({file}) => this.app.vault.trash(file,false));
     },{cls:"mod-warning"});
-    remove.setAttr("aria-label","确认移到回收站");
+    remove.setAttr("aria-label",t("确认移到回收站","Confirm move to trash"));
     cancel.focus();
   }
   onClose() { this.contentEl.empty(); }
@@ -3893,8 +4278,8 @@ class FolderBrowser extends Component {
 
   onload() {
     const {workspace,vault,metadataCache} = this.app;
-    this.plugin.addCommand({
-      id:"folder-browser", name:"打开或收起文件夹笔记列表",
+    localizedCommand(this.plugin,{
+      id:"folder-browser", name:() => t("打开或收起文件夹笔记列表","Toggle folder note list"),
       callback:() => {
         if (this.folder) return this.collapsed ? this.open(this.folder) : this.collapse();
         const last = this.previousPath && vault.getAbstractFileByPath(this.previousPath);
@@ -3902,7 +4287,7 @@ class FolderBrowser extends Component {
       }
     });
     this.registerEvent(workspace.on("file-menu",(menu,file) => {
-      if (file instanceof TFolder) menu.addItem(item => item.setTitle("在中栏查看笔记")
+      if (file instanceof TFolder) menu.addItem(item => item.setTitle(t("在中栏查看笔记","Show notes in middle pane"))
         .setIcon("panel-left-open").onClick(() => this.open(file)));
     }));
     this.registerDomEvent(document,"click",e => this.onFolderClick(e),{capture:true});
@@ -3949,7 +4334,7 @@ class FolderBrowser extends Component {
     this.clearSelection();
     this.list.empty();
     this.clearFilters();
-    this.count.setText("正在读取笔记…");
+    this.count.setText(t("正在读取笔记…","Loading notes…"));
     this.schedule(true);
   }
   onFolderClick(e) {
@@ -3971,7 +4356,7 @@ class FolderBrowser extends Component {
     this.collapsed = collapsed;
     if (!this.placePanel()) {
       this.close();
-      new Notice("请在 Obsidian 主窗口中打开笔记列表");
+      new Notice(t("请在 Obsidian 主窗口中打开笔记列表","Open the note list in the main Obsidian window."));
       return;
     }
     this.actionsMenu?.hide();
@@ -3985,7 +4370,7 @@ class FolderBrowser extends Component {
       this.cards.clear();
       this.list.empty();
       this.chips.empty();
-      this.count.setText("正在读取笔记…");
+      this.count.setText(t("正在读取笔记…","Loading notes…"));
     }
     if (resuming) this.list.scrollTop = this.scrollTop;
     this.persist();
@@ -4047,7 +4432,7 @@ class FolderBrowser extends Component {
       // the built-in sidebar toggle. Keep a narrow fallback for hidden tab bars.
       const tabs = [...root.querySelectorAll(".workspace-tab-header-container > .workspace-tab-header-container-inner")]
         .find(strip => strip.parentElement.offsetHeight > 0);
-      this.reopen.title = "展开笔记列表 · " + (this.folder.isRoot() ? this.app.vault.getName() : this.folder.name);
+      this.reopen.title = t("展开笔记列表 · ","Expand note list · ") + (this.folder.isRoot() ? this.app.vault.getName() : this.folder.name);
       this.reopen.setAttr("aria-label",this.reopen.title);
       if (tabs) {
         if (tabs.previousElementSibling !== this.reopen) tabs.before(this.reopen);
@@ -4117,22 +4502,41 @@ class FolderBrowser extends Component {
     }
   }
 
+  renderLanguage() {
+    if (!this.folder || !this.panel) return;
+    const search = this.search.value;
+    if (!this.collapsed) this.scrollTop = this.list.scrollTop;
+    this.revision++;
+    clearTimeout(this.refreshTimer);
+    this.actionsMenu?.hide();
+    this.observer?.disconnect();
+    this.reopen?.remove();
+    this.panel.remove();
+    this.cards.clear();
+    this.build();
+    this.search.value = search;
+    this.clear.hidden = !search;
+    if (!this.placePanel()) return this.close();
+    this.restoreScroll = this.scrollTop;
+    this.schedule();
+  }
+
   build() {
     this.panel = document.createElement("aside");
     this.panel.className = "sj-browser";
-    this.panel.setAttr("aria-label","文件夹笔记列表");
-    this.reopen = button(this.panel,"展开笔记列表",() => this.open(this.folder),
+    this.panel.setAttr("aria-label",t("文件夹笔记列表","Folder note list"));
+    this.reopen = button(this.panel,t("展开笔记列表","Expand note list"),() => this.open(this.folder),
       {cls:"sj-b-reopen",icon:"panel-left-open",iconOnly:true});
     const header = this.panel.createDiv({cls:"sj-b-head"});
     const top = header.createDiv({cls:"sj-b-top"});
     this.title = top.createEl("strong");
-    button(top,"收起笔记列表",() => this.collapse(),{cls:"sj-b-icon",icon:"panel-left-close",iconOnly:true});
+    button(top,t("收起笔记列表","Collapse note list"),() => this.collapse(),{cls:"sj-b-icon",icon:"panel-left-close",iconOnly:true});
     this.count = header.createDiv({cls:"sj-b-count",attr:{"aria-live":"polite"}});
     const tools = header.createDiv({cls:"sj-b-tools"});
     const search = tools.createDiv({cls:"sj-b-search"});
     setIcon(search.createSpan(),"search");
-    this.search = search.createEl("input",{type:"text",attr:{"aria-label":"在当前文件夹搜索标题、正文或标签",placeholder:"搜索笔记",spellcheck:"false"}});
-    this.clear = button(search,"清除搜索",() => {
+    this.search = search.createEl("input",{type:"text",attr:{"aria-label":t("在当前文件夹搜索标题、正文或标签","Search titles, text, or tags in this folder"),placeholder:t("搜索笔记","Search notes"),spellcheck:"false"}});
+    this.clear = button(search,t("清除搜索","Clear search"),() => {
       this.search.value = "";
       this.search.oninput();
       this.search.focus();
@@ -4158,7 +4562,7 @@ class FolderBrowser extends Component {
         this.schedule(true);
       }
     };
-    this.more = button(tools,"筛选、排序和视图",() => {
+    this.more = button(tools,t("筛选、排序和视图","Filter, sort, and view"),() => {
       if (this.menu.hidden) this.showMenu();
       else this.hideMenu();
     },{cls:"sj-b-icon sj-b-more",icon:"ellipsis",iconOnly:true});
@@ -4167,11 +4571,11 @@ class FolderBrowser extends Component {
     this.selectionBar = header.createDiv({cls:"sj-b-selection"});
     this.selectionBar.hidden = true;
     this.selectionCount = this.selectionBar.createSpan({attr:{"aria-live":"polite"}});
-    button(this.selectionBar,"移动所选笔记",() => new MoveNotes(this,[...this.selected]).open(),
+    button(this.selectionBar,t("移动所选笔记","Move selected notes"),() => new MoveNotes(this,[...this.selected]).open(),
       {cls:"sj-b-icon",icon:"folder-input",iconOnly:true});
-    button(this.selectionBar,"删除所选笔记",() => new TrashNotes(this,[...this.selected]).open(),
+    button(this.selectionBar,t("删除所选笔记","Delete selected notes"),() => new TrashNotes(this,[...this.selected]).open(),
       {cls:"sj-b-icon sj-b-warning",icon:"trash-2",iconOnly:true});
-    button(this.selectionBar,"取消选择",() => this.clearSelection(),
+    button(this.selectionBar,t("取消选择","Clear selection"),() => this.clearSelection(),
       {cls:"sj-b-icon",icon:"x",iconOnly:true});
     this.menu = this.panel.createDiv({cls:"sj-b-menu"});
     this.menu.hidden = true;
@@ -4186,7 +4590,7 @@ class FolderBrowser extends Component {
         this.clearSelection();
       }
     };
-    this.list = this.panel.createDiv({cls:"sj-b-list",attr:{role:"list","aria-label":"笔记"}});
+    this.list = this.panel.createDiv({cls:"sj-b-list",attr:{role:"list","aria-label":t("笔记","Notes")}});
     this.list.onkeydown = e => {
       const row = e.target.closest(".sj-b-row");
       if (!row || !["ArrowUp","ArrowDown"].includes(e.key)) return;
@@ -4196,7 +4600,7 @@ class FolderBrowser extends Component {
       else if (e.key === "ArrowUp") this.search.focus();
     };
     this.divider = this.panel.createDiv({cls:"sj-b-divider",attr:{
-      role:"separator",tabindex:"0","aria-label":"调整笔记列表宽度","aria-orientation":"vertical","aria-valuemin":"210"
+      role:"separator",tabindex:"0","aria-label":t("调整笔记列表宽度","Resize note list"),"aria-orientation":"vertical","aria-valuemin":"210"
     }});
     this.observer = new ResizeObserver(() => this.resize());
     this.wireDivider();
@@ -4265,12 +4669,12 @@ class FolderBrowser extends Component {
         else this.schedule(true);
       };
     };
-    const first = field("筛选",FILTERS,this.filter,value => { this.filter = value; });
-    field("排序",SORTS,this.options.sort,value => { this.options.sort = value; });
-    field("视图",VIEWS,this.options.view,value => { this.options.view = value; });
+    const first = field(t("筛选","Filter"),FILTERS,this.filter,value => { this.filter = value; });
+    field(t("排序","Sort"),SORTS,this.options.sort,value => { this.options.sort = value; });
+    field(t("视图","View"),VIEWS,this.options.view,value => { this.options.view = value; });
     this.menu.createDiv({cls:"sj-b-separator"});
-    toggle("包含子文件夹","recursive");
-    toggle("左栏收起笔记文件","foldersOnly");
+    toggle(t("包含子文件夹","Include subfolders"),"recursive");
+    toggle(t("左栏收起笔记文件","Hide notes in file explorer"),"foldersOnly");
     first.focus();
   }
 
@@ -4289,6 +4693,7 @@ class FolderBrowser extends Component {
     if (reset) {
       this.clearSelection();
       this.limit = PAGE_SIZE;
+      this.restoreScroll = null;
       this.afterSearch = null;
       this.list.scrollTop = 0;
     }
@@ -4297,7 +4702,7 @@ class FolderBrowser extends Component {
       this.refresh(revision).catch(err => {
         if (revision !== this.revision) return;
         this.busy = false;
-        this.count.setText("无法加载笔记");
+        this.count.setText(t("无法加载笔记","Unable to load notes"));
         report(err);
       });
     },delay);
@@ -4316,7 +4721,7 @@ class FolderBrowser extends Component {
       }
       return result;
     } catch {
-      return {summary:"暂时无法读取正文",raw:"",failed:true};
+      return {summary:t("暂时无法读取正文","Preview unavailable"),raw:"",failed:true};
     }
   }
 
@@ -4344,7 +4749,7 @@ class FolderBrowser extends Component {
       entries.push({file,pinned,tags});
     }
     entries.sort((a,b) => compareNotes(a,b,options.sort));
-    if (searching) this.count.setText("正在搜索 " + entries.length + " 篇笔记…");
+    if (searching) this.count.setText(t("正在搜索 ","Searching ")+browserNoteCount(entries.length)+"…");
     const matches = [];
     let failures = 0;
     const needsText = searching || options.view === "cards";
@@ -4370,9 +4775,9 @@ class FolderBrowser extends Component {
     }
     const results = searching ? matches : entries;
     const filtered = searching || filter !== "all";
-    const scope = options.recursive ? "含子文件夹" : "仅当前文件夹";
+    const scope = options.recursive ? t("含子文件夹","With subfolders") : t("仅当前文件夹","This folder");
     const count = filtered ? results.length + " / " + files.length : files.length;
-    this.count.setText(scope + " · " + count + " 篇笔记" + (failures ? " · " + failures + " 篇读取失败" : ""));
+    this.count.setText(scope + " · " + browserNoteCount(count,files.length) + (failures ? " · " + failures + t(" 篇读取失败"," failed") : ""));
     this.renderRows(results,filtered);
     this.busy = false;
     const first = this.list.querySelector(".sj-b-open");
@@ -4420,7 +4825,7 @@ class FolderBrowser extends Component {
     }
     const paths = new Set([...this.selected].map(file => file.path));
     this.selectionBar.hidden = !paths.size;
-    this.selectionCount.setText("已选 " + paths.size + " 篇");
+    this.selectionCount.setText(t("已选 "+paths.size+" 篇",paths.size+" selected"));
     this.list.classList.toggle("sj-b-selecting",paths.size > 0);
     for (const [path,row] of this.cards) {
       row.classList.toggle("sj-b-picked",paths.has(path));
@@ -4431,7 +4836,7 @@ class FolderBrowser extends Component {
   }
 
   async runBatch(targets,verb,action) {
-    if (this.operating) throw Error("请等待上一次文件操作完成");
+    if (this.operating) throw Error(t("请等待上一次文件操作完成","Wait for the previous file operation to finish."));
     this.operating = true;
     let done = 0;
     try {
@@ -4442,9 +4847,9 @@ class FolderBrowser extends Component {
         done++;
       }
       this.clearSelection();
-      new Notice("已将 " + done + " 篇笔记" + verb,2200);
+      new Notice(t("已将 ","Moved ")+browserNoteCount(done)+verb,2200);
     } catch (err) {
-      throw Error("已完成 " + done + " / " + targets.length + "，操作中止。" + (err.message || err));
+      throw Error(t("已完成 ","Stopped after ") + done + " / " + targets.length + t("，操作中止。",". ") + (err.message || err));
     } finally {
       this.operating = false;
       if (this.folder) this.syncSelection();
@@ -4463,13 +4868,14 @@ class FolderBrowser extends Component {
     for (const {file,path,next} of targets) {
       checkNote(this.app,file,path);
       const key = next.toLocaleLowerCase();
-      if (names.has(key)) throw Error("所选笔记中有同名文件，请先重命名：" + file.name);
+      if (names.has(key)) throw Error(t("所选笔记中有同名文件，请先重命名：","Two selected notes have the same name. Rename one first. ") + file.name);
       names.add(key);
       await ensureAvailable(vault,next);
     }
-    await this.runBatch(targets,"移到「" + (folder.isRoot() ? "根目录" : folder.path) + "」",async ({file,next}) => {
+    const destination = folder.isRoot() ? t("根目录","vault root") : folder.path;
+    await this.runBatch(targets,t("移到「"+destination+"」"," to “"+destination+"”"),async ({file,next}) => {
       if (folder !== vault.getRoot() && vault.getAbstractFileByPath(folder.path) !== folder ||
-          notePath(folder,file.name) !== next) throw Error("目标文件夹已更改，请重新选择");
+          notePath(folder,file.name) !== next) throw Error(t("目标文件夹已更改，请重新选择","The destination folder has changed. Select it again."));
       await fileManager.renameFile(file,next);
     });
   }
@@ -4482,13 +4888,13 @@ class FolderBrowser extends Component {
     let number = same ? 1 : 0;
     let next;
     do {
-      const suffix = number ? " - 副本" + (number > 1 ? " " + number : "") : "";
+      const suffix = number ? t(" - 副本"," - Copy") + (number > 1 ? " " + number : "") : "";
       next = notePath(destination,file.basename + suffix + "." + file.extension);
       number++;
     } while (vault.getAbstractFileByPath(next) || await vault.adapter.exists(next));
     checkNote(this.app,file,path);
     const copy = await vault.copy(file,next);
-    new Notice("已创建 " + copy.path,2300);
+    new Notice(t("已创建 ","Created ") + copy.path,2300);
     if (same && this.folder && !this.collapsed) await this.openNote(copy);
   }
 
@@ -4514,28 +4920,28 @@ class FolderBrowser extends Component {
     });
     const copyText = async (text,label) => {
       await window.navigator.clipboard.writeText(text);
-      new Notice("已复制" + label,1500);
+      new Notice(t("已复制","Copied ") + label,1500);
     };
-    action("打开笔记","file-text",() => this.openNote(file));
-    action("在新标签页打开","square-arrow-out-up-right",() => this.openNote(file,true));
-    action("选择笔记","square-check",() => this.toggleSelection(file));
-    action(this.pins.has(file.path) ? "取消置顶" : "置顶笔记","star",() => this.togglePin(file));
+    action(t("打开笔记","Open note"),"file-text",() => this.openNote(file));
+    action(t("在新标签页打开","Open in new tab"),"square-arrow-out-up-right",() => this.openNote(file,true));
+    action(t("选择笔记","Select note"),"square-check",() => this.toggleSelection(file));
+    action(this.pins.has(file.path) ? t("取消置顶","Unpin note") : t("置顶笔记","Pin note"),"star",() => this.togglePin(file));
     menu.addSeparator();
-    action("重命名…","pencil",() => new RenameNote(this.app,file).open());
-    action("移动到文件夹…","folder-input",() => new MoveNotes(this,[file]).open());
-    action("创建副本","copy-plus",() => this.copyNote(file));
-    const templates = this.app.vault.getAbstractFileByPath("模板");
+    action(t("重命名…","Rename…"),"pencil",() => new RenameNote(this.app,file).open());
+    action(t("移动到文件夹…","Move to folder…"),"folder-input",() => new MoveNotes(this,[file]).open());
+    action(t("创建副本","Duplicate note"),"copy-plus",() => this.copyNote(file));
+    const templates = this.app.vault.getAbstractFileByPath("模板") ?? this.app.vault.getAbstractFileByPath("Templates");
     if (templates instanceof TFolder && file.parent !== templates) {
-      action("另存为模板","layout-template",() => this.copyNote(file,templates));
+      action(t("另存为模板","Save as template"),"layout-template",() => this.copyNote(file,templates));
     }
     menu.addSeparator();
-    action("复制笔记链接","link",() => copyText(this.app.fileManager.generateMarkdownLink(
-      file,this.app.workspace.getActiveFile()?.path || ""),"笔记链接"));
-    action("复制文件路径","folder-tree",() => copyText(file.path,"库内路径"));
-    action("复制 Markdown","copy",async () => copyText(await this.app.vault.cachedRead(file),"Markdown"));
+    action(t("复制笔记链接","Copy note link"),"link",() => copyText(this.app.fileManager.generateMarkdownLink(
+      file,this.app.workspace.getActiveFile()?.path || ""),t("笔记链接","note link")));
+    action(t("复制文件路径","Copy file path"),"folder-tree",() => copyText(file.path,t("库内路径","vault path")));
+    action(t("复制 Markdown","Copy Markdown"),"copy",async () => copyText(await this.app.vault.cachedRead(file),"Markdown"));
     this.app.workspace.trigger("file-menu",menu,file,"roadmap-folder-list",this.app.workspace.getMostRecentLeaf(this.app.workspace.rootSplit));
     menu.addSeparator();
-    action("删除笔记…","trash-2",() => new TrashNotes(this,[file]).open(),true);
+    action(t("删除笔记…","Delete note…"),"trash-2",() => new TrashNotes(this,[file]).open(),true);
     if (event) menu.showAtMouseEvent(event);
     else {
       const rect = more.getBoundingClientRect();
@@ -4544,7 +4950,8 @@ class FolderBrowser extends Component {
   }
 
   renderRows(results,filtered) {
-    const top = this.list.scrollTop;
+    const top = this.restoreScroll ?? this.list.scrollTop;
+    this.restoreScroll = null;
     const focused = this.list.ownerDocument.activeElement?.closest?.(".sj-b-row");
     const focusedPath = focused?.dataset.path;
     const focusedButton = focused?.querySelector("button:focus")?.classList;
@@ -4554,8 +4961,8 @@ class FolderBrowser extends Component {
     if (!results.length) {
       const empty = this.list.createDiv({cls:"sj-b-empty"});
       setIcon(empty.createSpan(),filtered ? "search-x" : "folder-open");
-      empty.createDiv({text:filtered ? "没有匹配的笔记" : "这个文件夹里还没有笔记"});
-      if (filtered) button(empty,"清除搜索和筛选",() => {
+      empty.createDiv({text:filtered ? t("没有匹配的笔记","No matching notes") : t("这个文件夹里还没有笔记","This folder has no notes yet.")});
+      if (filtered) button(empty,t("清除搜索和筛选","Clear search and filters"),() => {
         this.clearFilters();
         this.schedule(true);
         this.search.focus();
@@ -4565,7 +4972,8 @@ class FolderBrowser extends Component {
     this.lastDay = now.format(dayFormat);
     for (const row of results.slice(0,this.limit)) this.renderRow(row,now);
     if (results.length > this.limit) {
-      button(this.list,"再显示 " + Math.min(PAGE_SIZE,results.length-this.limit) + " 篇",() => {
+      const next = Math.min(PAGE_SIZE,results.length-this.limit);
+      button(this.list,t("再显示 "+next+" 篇","Show "+next+" more"),() => {
         this.limit += PAGE_SIZE;
         this.schedule();
       },{cls:"sj-b-load"});
@@ -4583,12 +4991,12 @@ class FolderBrowser extends Component {
     const open = row.createEl("button",{cls:"sj-b-open",attr:{type:"button",title:file.path,"aria-label":file.basename}});
     open.createSpan({cls:"sj-b-name",text:file.basename});
     if (this.options.view === "cards") {
-      open.createSpan({cls:"sj-b-preview",text:preview || "空笔记"});
+      open.createSpan({cls:"sj-b-preview",text:preview || t("空笔记","Empty note")});
     }
     const details = open.createSpan({cls:"sj-b-meta"});
     const created = ["created","first"].includes(this.options.sort);
     const time = created ? file.stat.ctime : file.stat.mtime;
-    details.createEl("time",{text:listedDate(time,now),attr:{title:(created ? "创建于 " : "更新于 ") + moment(time).format("YYYY-MM-DD HH:mm")}});
+    details.createEl("time",{text:listedDate(time,now),attr:{title:(created ? t("创建于 ","Created ") : t("更新于 ","Modified ")) + moment(time).format("YYYY-MM-DD HH:mm")}});
     if (file.parent !== this.folder) details.createSpan({cls:"sj-b-location",text:file.parent?.name || ""});
     if (tags.length) details.createSpan({cls:"sj-b-tags",text:tags.join("  ")});
     open.onclick = e => {
@@ -4596,14 +5004,14 @@ class FolderBrowser extends Component {
         try { this.toggleSelection(file); } catch (err) { report(err); }
       } else this.openNote(file,e.ctrlKey || e.metaKey).catch(report);
     };
-    const star = button(row,pinned ? "取消置顶" : "置顶笔记",() => this.togglePin(file),
+    const star = button(row,pinned ? t("取消置顶","Unpin note") : t("置顶笔记","Pin note"),() => this.togglePin(file),
       {cls:"sj-b-icon sj-b-pin",icon:"star",iconOnly:true});
     star.setAttr("aria-pressed",String(pinned));
-    const more = button(row,"更多操作",() => this.showFileMenu(file,row,more),
+    const more = button(row,t("更多操作","More actions"),() => this.showFileMenu(file,row,more),
       {cls:"sj-b-icon sj-b-file-more",icon:"ellipsis",iconOnly:true});
     more.setAttr("aria-haspopup","menu");
     more.setAttr("aria-expanded","false");
-    button(row,"删除笔记",() => new TrashNotes(this,[file]).open(),
+    button(row,t("删除笔记","Delete note"),() => new TrashNotes(this,[file]).open(),
       {cls:"sj-b-icon sj-b-trash sj-b-warning",icon:"trash-2",iconOnly:true});
     row.oncontextmenu = e => {
       e.preventDefault();
@@ -4624,27 +5032,28 @@ class FolderBrowser extends Component {
 }
 
 // Formatting operates on the CodeMirror instance that owns the panel, even in a split window.
+
 const TOOLBAR_KEY = "roadmap-journal:format-toolbar";
 const FORMAT_GROUPS = [
-  [["undo","撤销","undo-2"],["redo","重做","redo-2"]],
-  [["heading","标题与正文","heading"],["bold","加粗","bold"],["italic","斜体","italic"],
-   ["strike","删除线","strikethrough"],["highlight","高亮","highlighter"],["code","行内代码","code"]],
-  [["link","插入网页链接","link"],["wiki","链接到笔记","link-2"],["attach","嵌入库内附件","paperclip"],
-   ["embed","嵌入笔记","file-input"],["sectionLink","链接到标题或段落","link-2"],["imageSize","调整图片尺寸","scaling"]],
-  [["bullet","无序列表","list"],["task","任务列表","list-checks"],["number","有序列表","list-ordered"],
-   ["quote","引用","quote"],["callout","提示框与折叠提示框","message-square-text"],
-   ["comment","注释","message-square-dashed"],["footnote","脚注","footprints"]],
-  [["table","插入表格","table"],["align","表格列对齐","align-center"],
-   ["divider","分隔线","minus"],["fence","代码块","square-code"],["math","行内公式","sigma"],
-   ["mathBlock","公式块","square-function"],["mermaid","Mermaid 流程图","workflow"]],
-  [["indentMore","增加缩进","indent-increase"],["indentLess","减少缩进","indent-decrease"],
-   ["swapLineUp","向上移动行","arrow-up-from-line"],["swapLineDown","向下移动行","arrow-down-from-line"],
-   ["toggleFold","折叠或展开当前段落","fold-vertical"],["foldAll","全部折叠","chevrons-down-up"],
-   ["unfoldAll","全部展开","chevrons-up-down"],["clearFormat","清除格式","remove-formatting"]],
-  [["textStyle","文字样式（HTML）","palette"],["brush","格式刷","paintbrush"]]
+  [["undo","撤销","Undo","undo-2"],["redo","重做","Redo","redo-2"]],
+  [["heading","标题与正文","Headings and paragraphs","heading"],["bold","加粗","Bold","bold"],["italic","斜体","Italic","italic"],
+   ["strike","删除线","Strikethrough","strikethrough"],["highlight","高亮","Highlight","highlighter"],["code","行内代码","Inline code","code"]],
+  [["link","插入网页链接","Insert web link","link"],["wiki","链接到笔记","Link to note","link-2"],["attach","嵌入库内附件","Embed attachment","paperclip"],
+   ["embed","嵌入笔记","Embed note","file-input"],["sectionLink","链接到标题或段落","Link to heading or block","link-2"],["imageSize","调整图片尺寸","Resize image","scaling"]],
+  [["bullet","无序列表","Bulleted list","list"],["task","任务列表","Task list","list-checks"],["number","有序列表","Numbered list","list-ordered"],
+   ["quote","引用","Blockquote","quote"],["callout","提示框与折叠提示框","Callouts and foldable callouts","message-square-text"],
+   ["comment","注释","Comment","message-square-dashed"],["footnote","脚注","Footnote","footprints"]],
+  [["table","插入表格","Insert table","table"],["align","表格列对齐","Table column alignment","align-center"],
+   ["divider","分隔线","Horizontal rule","minus"],["fence","代码块","Code block","square-code"],["math","行内公式","Inline math","sigma"],
+   ["mathBlock","公式块","Math block","square-function"],["mermaid","Mermaid 流程图","Mermaid flowchart","workflow"]],
+  [["indentMore","增加缩进","Increase indent","indent-increase"],["indentLess","减少缩进","Decrease indent","indent-decrease"],
+   ["swapLineUp","向上移动行","Move line up","arrow-up-from-line"],["swapLineDown","向下移动行","Move line down","arrow-down-from-line"],
+   ["toggleFold","折叠或展开当前段落","Toggle fold","fold-vertical"],["foldAll","全部折叠","Fold all","chevrons-down-up"],
+   ["unfoldAll","全部展开","Unfold all","chevrons-up-down"],["clearFormat","清除格式","Clear formatting","remove-formatting"]],
+  [["textStyle","文字样式（HTML）","Text style (HTML)","palette"],["brush","格式刷","Format painter","paintbrush"]]
 ];
 const TOOLS = new Map(FORMAT_GROUPS.flatMap((items,group) =>
-  items.map(([key,label,icon]) => [key,{key,label,icon,group}])));
+  items.map(([key,zh,en,icon]) => [key,{key,get label() { return t(zh,en); },icon,group}])));
 const BASIC_TOOLS = ["undo","redo","heading","bold","italic","strike","highlight","code",
   "link","wiki","bullet","task","number","quote","table"];
 const EDITOR_ACTIONS = new Set(["indentMore","indentLess","swapLineUp","swapLineDown","toggleFold","foldAll","unfoldAll"]);
@@ -4696,7 +5105,7 @@ function describeTool(app,key) {
   if (TOOLS.has(key)) return TOOLS.get(key);
   const id = key.slice(COMMAND_PREFIX.length);
   const command = lookupCommand(app,id);
-  return {key,label:command?.name || "未启用 · " + id,
+  return {key,label:command?.name || t("未启用 · ","Unavailable · ") + id,
     icon:command?.icon || "command",group:-1,unavailable:!command,needsLabel:command && !command.icon};
 }
 
@@ -4854,8 +5263,9 @@ function insertBlock(doc,range,kind) {
     const rule = prefix + (at ? "---\n\n" : "***\n\n");
     return editPlan(at,at,rule,rule.length);
   }
-  const table = "| 列 1 | 列 2 |\n| --- | --- |\n|     |     |\n|     |     |\n\n";
-  return editPlan(at,at,prefix + table,prefix.length+2,prefix.length+5);
+  const firstHeader = t("列 1","Column 1");
+  const table = "| "+firstHeader+" | "+t("列 2","Column 2")+" |\n| --- | --- |\n|     |     |\n|     |     |\n\n";
+  return editPlan(at,at,prefix + table,prefix.length+2,prefix.length+2+firstHeader.length);
 }
 
 class WebLinkDialog extends Modal {
@@ -4865,7 +5275,7 @@ class WebLinkDialog extends Modal {
     this.insert = insert;
   }
   onOpen() {
-    this.setTitle("插入网页链接");
+    this.setTitle(t("插入网页链接","Insert web link"));
     const form = this.contentEl.createEl("form",{cls:"sj-format-link"});
     const urlSelected = /^(?:https?:\/\/|mailto:)\S+$/i.test(this.selection);
     const field = (label,value,placeholder) => {
@@ -4874,12 +5284,12 @@ class WebLinkDialog extends Modal {
       input.value = value;
       return input;
     };
-    const name = field("显示文字",urlSelected ? "" : this.selection,"留空时显示网址");
-    const url = field("网址",urlSelected ? this.selection : "","https://");
+    const name = field(t("显示文字","Link text"),urlSelected ? "" : this.selection,t("留空时显示网址","Leave blank to show the URL"));
+    const url = field(t("网址","URL"),urlSelected ? this.selection : "","https://");
     url.required = true;
     const foot = form.createDiv({cls:"modal-button-container"});
-    button(foot,"取消",() => this.close());
-    foot.createEl("button",{cls:"mod-cta",text:"插入链接",attr:{type:"submit"}});
+    button(foot,t("取消","Cancel"),() => this.close());
+    foot.createEl("button",{cls:"mod-cta",text:t("插入链接","Insert link"),attr:{type:"submit"}});
     form.onsubmit = e => {
       e.preventDefault();
       let href = url.value.trim();
@@ -4887,7 +5297,7 @@ class WebLinkDialog extends Modal {
       try {
         if (!/^(https?:\/\/|mailto:)/i.test(href)) throw Error();
         new URL(href);
-      } catch { new Notice("请填写有效的网址或邮件链接"); url.focus(); return; }
+      } catch { new Notice(t("请填写有效的网址或邮件链接","Enter a valid web or email link.")); url.focus(); return; }
       const label = (name.value.trim() || href).replace(/[[\]\\]/g,"\\$&");
       const target = href.replace(/[\s()<>]/g,c => "%" + c.charCodeAt(0).toString(16));
       this.close();
@@ -4903,12 +5313,12 @@ class SectionLinkPicker extends FuzzySuggestModal {
     super(app);
     this.file = file;
     this.onSelect = onSelect;
-    this.setPlaceholder("选择标题或已有段落 ID");
+    this.setPlaceholder(t("选择标题或已有段落 ID","Choose a heading or existing block ID"));
   }
   getItems() {
     const cache = this.app.metadataCache.getFileCache(this.file);
     const headings = (cache?.headings || []).map(h => ({label:"#".repeat(h.level) + " " + h.heading,sub:"#"+h.heading}));
-    const blocks = Object.keys(cache?.blocks || {}).map(id => ({label:"段落 · ^"+id,sub:"#^"+id}));
+    const blocks = Object.keys(cache?.blocks || {}).map(id => ({label:t("段落 · ^","Block · ^")+id,sub:"#^"+id}));
     return headings.concat(blocks);
   }
   getItemText(item) { return item.label; }
@@ -4922,8 +5332,8 @@ class LinkFilePicker extends FuzzySuggestModal {
     this.kind = kind;
     this.selection = selection;
     this.insert = insert;
-    this.setPlaceholder(kind === "attach" ? "查找仓库内的图片、PDF 或其他附件" :
-      kind === "embed" ? "搜索要嵌入的笔记" : "搜索要链接的笔记");
+    this.setPlaceholder(kind === "attach" ? t("查找仓库内的图片、PDF 或其他附件","Find an image, PDF, or other attachment in this vault") :
+      kind === "embed" ? t("搜索要嵌入的笔记","Find a note to embed") : t("搜索要链接的笔记","Find a note to link to"));
   }
   getItems() {
     const vault = this.app.vault;
@@ -4940,7 +5350,7 @@ class LinkFilePicker extends FuzzySuggestModal {
     if (this.kind !== "sectionLink") return insertLink("");
     const picker = new SectionLinkPicker(this.app,file,insertLink);
     if (picker.getItems().length) picker.open();
-    else new Notice("这篇笔记还没有标题或段落 ID。");
+    else new Notice(t("这篇笔记还没有标题或段落 ID。","This note has no headings or block IDs yet."));
   }
 }
 
@@ -4949,7 +5359,7 @@ class AddToolPicker extends FuzzySuggestModal {
     super(dialog.app);
     this.dialog = dialog;
     this.custom = custom;
-    this.setPlaceholder(custom ? "搜索 Obsidian 或插件命令，选择后加入「更多」" : "搜索要恢复到「更多」的功能");
+    this.setPlaceholder(custom ? t("搜索 Obsidian 或插件命令，选择后加入「更多」","Find an Obsidian or plugin command to add to More") : t("搜索要恢复到「更多」的功能","Find a hidden tool to restore to More"));
   }
   getItems() {
     const {draft} = this.dialog;
@@ -4972,27 +5382,27 @@ class ToolLayoutDialog extends Modal {
     this.draft = toolLayout(toolbar.layout);
   }
   onOpen() {
-    this.setTitle("自定义格式工具栏");
+    this.setTitle(t("自定义格式工具栏","Customize formatting toolbar"));
     this.modalEl.addClass("sj-tools-modal");
     const el = this.contentEl;
-    el.createDiv({cls:"sj-tools-desc",text:"拖动或用箭头调整位置。工具栏前面的按钮优先显示，新加的命令会出现在「更多」顶部。"});
+    el.createDiv({cls:"sj-tools-desc",text:t("拖动或用箭头调整位置。工具栏前面的按钮优先显示，新加的命令会出现在「更多」顶部。","Drag buttons or use the arrows to reorder them. The first buttons stay visible on narrow screens. New commands appear at the top of More.")});
     const actions = el.createDiv({cls:"sj-tools-actions"});
-    button(actions,"添加命令",() => {
+    button(actions,t("添加命令","Add command"),() => {
       if (!this.app.commands?.commands && !this.app.commands?.listCommands) {
-        new Notice("当前版本无法列出命令，仍可编辑内置按钮。");
+        new Notice(t("当前版本无法列出命令，仍可编辑内置按钮。","This version cannot list commands. You can still customize built-in buttons."));
         return;
       }
       new AddToolPicker(this,true).open();
     },{cls:"sj-tools-text",icon:"plus"});
-    this.restore = button(actions,"已隐藏",() => new AddToolPicker(this,false).open(),
+    this.restore = button(actions,t("已隐藏","Hidden"),() => new AddToolPicker(this,false).open(),
       {cls:"sj-tools-text",icon:"eye-off"});
-    button(actions,"恢复默认",() => {
+    button(actions,t("恢复默认","Reset to defaults"),() => {
       this.draft = toolLayout();
       this.draw();
     },{cls:"sj-tools-text sj-tools-reset",icon:"rotate-ccw"});
     const grid = el.createDiv({cls:"sj-tools-grid"});
     this.zones = {};
-    for (const [zone,name] of [["bar","工具栏"],["menu","更多菜单"]]) {
+    for (const [zone,name] of [["bar",t("工具栏","Toolbar")],["menu",t("更多菜单","More menu")]]) {
       const col = grid.createDiv({cls:"sj-tools-col"});
       const header = col.createDiv({cls:"sj-tools-heading",text:name});
       const count = header.createSpan();
@@ -5015,8 +5425,8 @@ class ToolLayoutDialog extends Modal {
       };
     }
     const foot = el.createDiv({cls:"modal-button-container"});
-    button(foot,"取消",() => this.close());
-    button(foot,"保存布局",() => {
+    button(foot,t("取消","Cancel"),() => this.close());
+    button(foot,t("保存布局","Save layout"),() => {
       this.toolbar.saveLayout(this.draft);
       this.close();
     },{cls:"mod-cta"});
@@ -5055,7 +5465,7 @@ class ToolLayoutDialog extends Modal {
 
   draw() {
     const count = this.draft.hidden.length;
-    this.restore.lastElementChild.setText("已隐藏 " + count);
+    this.restore.lastElementChild.setText(t("已隐藏 ","Hidden ") + count);
     this.restore.disabled = !count;
     for (const zone of ["bar","menu"]) {
       const {list,count} = this.zones[zone];
@@ -5064,7 +5474,7 @@ class ToolLayoutDialog extends Modal {
       const top = list.scrollTop;
       list.empty();
       const bar = zone === "bar";
-      if (!keys.length) list.createDiv({cls:"sj-tools-empty",text:bar ? "拖到这里常驻显示" : "拖到这里放入更多菜单"});
+      if (!keys.length) list.createDiv({cls:"sj-tools-empty",text:bar ? t("拖到这里常驻显示","Drop here to pin to the toolbar") : t("拖到这里放入更多菜单","Drop here to add to More")});
       keys.forEach((key,index) => {
         const tool = describeTool(this.app,key);
         const row = list.createDiv({cls:"sj-tool-row",attr:{tabindex:"0",role:"listitem",title:tool.label}});
@@ -5086,10 +5496,10 @@ class ToolLayoutDialog extends Modal {
         const up = () => this.change(key,zone,Math.max(0,index-1));
         const down = () => this.change(key,zone,index+1);
         const other = () => this.change(key,bar ? "menu" : "bar");
-        action("上移","chevron-up",up).disabled = !index;
-        action("下移","chevron-down",down).disabled = index === keys.length-1;
-        action(bar ? "移到更多菜单" : "移到工具栏",bar ? "arrow-right" : "arrow-left",other);
-        action(TOOLS.has(key) ? "隐藏" : "移除命令","x",() => this.change(key,"hidden"));
+        action(t("上移","Move up"),"chevron-up",up).disabled = !index;
+        action(t("下移","Move down"),"chevron-down",down).disabled = index === keys.length-1;
+        action(bar ? t("移到更多菜单","Move to More") : t("移到工具栏","Move to toolbar"),bar ? "arrow-right" : "arrow-left",other);
+        action(TOOLS.has(key) ? t("隐藏","Hide") : t("移除命令","Remove command"),"x",() => this.change(key,"hidden"));
         row.onkeydown = e => {
           if (!e.altKey || !e.key.startsWith("Arrow")) return;
           e.preventDefault();
@@ -5111,23 +5521,24 @@ class FormatSettings extends PluginSettingTab {
   }
   display() {
     this.containerEl.empty();
+    renderLanguageSetting(this);
     const privacy=this.toolbar.plugin.privacy;
     if (privacy) {
-      new Setting(this.containerEl).setName("隐私保护").setHeading();
-      new Setting(this.containerEl).setName("文件夹保护").setDesc("右键文件夹选择「设置访问密码」防误看，或「加密文件夹」原地保护内容。文件名可见，加密前请备份。");
-      new Setting(this.containerEl).setName("闲置后自动锁定").setDesc("同时锁定访问密码、加密文件夹和旧版私密空间。")
-        .addDropdown(d=>d.addOptions({"5":"5 分钟","15":"15 分钟","30":"30 分钟","0":"仅手动锁定"}).setValue(String(privacy.minutes))
+      new Setting(this.containerEl).setName(t("隐私保护","Privacy")).setHeading();
+      new Setting(this.containerEl).setName(t("文件夹保护","Folder protection")).setDesc(t("右键文件夹选择「设置访问密码」防误看，或「加密文件夹」原地保护内容。文件名可见，加密前请备份。","Right-click a folder and choose “Set access password” to prevent casual viewing or “Encrypt folder” to encrypt files in place. File names remain visible. Back up your files first."));
+      new Setting(this.containerEl).setName(t("闲置后自动锁定","Auto-lock when idle")).setDesc(t("同时锁定访问密码、加密文件夹和旧版私密空间。","Lock password-protected folders, encrypted folders, and legacy private spaces together."))
+        .addDropdown(d=>d.addOptions({"5":t("5 分钟","5 minutes"),"15":t("15 分钟","15 minutes"),"30":t("30 分钟","30 minutes"),"0":t("仅手动锁定","Manual only")}).setValue(String(privacy.minutes))
           .onChange(v=>{privacy.persist(privacy.rules,Number(v));privacy.touched=Date.now();}));
-      if (this.app.vault.getFiles().some(f=>f.extension==="jotelm") || this.app.loadLocalStorage("roadmap-journal:rescue")?.length) new Setting(this.containerEl).setName("旧版私密空间").setDesc("打开已有的 .jotelm 文件或恢复本机加密副本。")
-        .addButton(b=>b.setButtonText("打开").onClick(()=>new SpacePicker(privacy).open()));
-      new Setting(this.containerEl).setName("编辑").setHeading();
+      if (this.app.vault.getFiles().some(f=>f.extension==="jotelm") || this.app.loadLocalStorage("roadmap-journal:rescue")?.length) new Setting(this.containerEl).setName(t("旧版私密空间","Legacy private spaces")).setDesc(t("打开已有的 .jotelm 文件或恢复本机加密副本。","Open an existing .jotelm file or recover an encrypted copy on this device."))
+        .addButton(b=>b.setButtonText(t("打开","Open")).onClick(()=>new SpacePicker(privacy).open()));
+      new Setting(this.containerEl).setName(t("编辑","Editing")).setHeading();
     }
-    new Setting(this.containerEl).setName("显示 Markdown 格式工具栏")
-      .setDesc("在桌面版笔记正文上方显示排版按钮。阅读视图自动隐藏，也可右键单击正文切换。")
+    new Setting(this.containerEl).setName(t("显示 Markdown 格式工具栏","Show Markdown formatting toolbar"))
+      .setDesc(t("在桌面版笔记正文上方显示排版按钮。阅读视图自动隐藏，也可右键单击正文切换。","Show formatting buttons above the desktop editor. The toolbar hides in Reading view. Right-click in the editor to toggle it."))
       .addToggle(toggle => toggle.setValue(this.toolbar.enabled).onChange(value => this.toolbar.setEnabled(value)));
-    new Setting(this.containerEl).setName("工具栏与更多菜单")
-      .setDesc("增减按钮、调整顺序或添加 Obsidian 命令。布局保存在本机的当前仓库。")
-      .addButton(btn => btn.setButtonText("自定义…").onClick(() => this.toolbar.customize()));
+    new Setting(this.containerEl).setName(t("工具栏与更多菜单","Toolbar and More menu"))
+      .setDesc(t("增减按钮、调整顺序或添加 Obsidian 命令。布局保存在本机的当前仓库。","Add, remove, or reorder buttons and Obsidian commands. The layout is saved locally for this vault."))
+      .addButton(btn => btn.setButtonText(t("自定义…","Customize…")).onClick(() => this.toolbar.customize()));
   }
 }
 
@@ -5148,14 +5559,14 @@ class FormatToolbar extends Component {
       this.extensions = this.enabled ? [this.extension] : [];
       this.plugin.registerEditorExtension(this.extensions);
     } catch (err) {
-      console.error(this.plugin.manifest.name+" · 格式工具栏",err);
-      new Notice("无法加载格式工具栏，"+this.plugin.manifest.name+"的其他功能仍可使用");
+      console.error(this.plugin.manifest.name+t(" · 格式工具栏"," · Formatting toolbar"),err);
+      const name = this.plugin.manifest.name;
+      new Notice(t("无法加载格式工具栏，"+name+"的其他功能仍可使用","Could not load the formatting toolbar. Other "+name+" features are still available."));
       return;
     }
-    this.plugin.addSettingTab(new FormatSettings(this));
-    this.plugin.addCommand({id:"toggle-format-toolbar",name:"显示或隐藏 Markdown 格式工具栏",
+    localizedCommand(this.plugin,{id:"toggle-format-toolbar",name:() => t("显示或隐藏 Markdown 格式工具栏","Toggle Markdown formatting toolbar"),
       callback:() => this.setEnabled(!this.enabled)});
-    this.plugin.addCommand({id:"customize-format-toolbar",name:"自定义格式工具栏与更多菜单",
+    localizedCommand(this.plugin,{id:"customize-format-toolbar",name:() => t("自定义格式工具栏与更多菜单","Customize formatting toolbar and More menu"),
       callback:() => this.customize()});
     this.app.workspace.onLayoutReady?.(() => {
       if (this.plugin.live && this.layout.bar.some(key => key.startsWith(COMMAND_PREFIX))) {
@@ -5164,7 +5575,7 @@ class FormatToolbar extends Component {
     });
     this.registerEvent(this.app.workspace.on("editor-menu",(menu,editor,info) => {
       if (!info?.file || info.file.extension !== "md") return;
-      menu.addItem(item => item.setTitle(this.enabled ? "隐藏格式工具栏" : "显示格式工具栏")
+      menu.addItem(item => item.setTitle(this.enabled ? t("隐藏格式工具栏","Hide formatting toolbar") : t("显示格式工具栏","Show formatting toolbar"))
         .setIcon("panel-top").onClick(() => this.setEnabled(!this.enabled)));
     }));
   }
@@ -5224,7 +5635,7 @@ function advancedBlockPlan(doc,range,kind) {
   if (kind === "comment") {
     if (text.length >= 4 && text.startsWith("%%") && text.endsWith("%%") && !text.slice(2,-2).includes("%%"))
       return wrap(start,end,"",text.slice(2,-2),"");
-    if (text.includes("%%")) throw new Error("选区中已有 %%，请单独选择一段注释。");
+    if (text.includes("%%")) throw new Error(t("选区中已有 %%，请单独选择一段注释。","The selection includes %%. Select one comment at a time."));
     if (start >= 2 && end+2 <= doc.length && doc.sliceString(start-2,start) === "%%" &&
         doc.sliceString(end,end+2) === "%%") return wrap(start-2,end+2,"",text,"");
     const newline = text.includes("\n") && start > doc.lineAt(start).from ? "\n" : "";
@@ -5242,21 +5653,21 @@ function advancedBlockPlan(doc,range,kind) {
   const left = !before || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
   const right = after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
   if (kind === "mermaid") {
-    return wrap(start,end,left + "```mermaid\nflowchart TD\n    A[","开始","] --> B[结束]\n```" + right);
+    return wrap(start,end,left + "```mermaid\nflowchart TD\n    A[",t("开始","Start"),"] --> B["+t("结束","End")+"]\n```" + right);
   }
   if (kind === "mathBlock") {
-    if (text.includes("$$")) throw new Error("请选择公式内容，不要包含 $$ 标记。");
+    if (text.includes("$$")) throw new Error(t("请选择公式内容，不要包含 $$ 标记。","Select the formula without the $$ markers."));
     return wrap(start,end,left + "$$\n",text,"\n$$" + right);
   }
   const callout = /^callout:(note|tip|warning|question|example|quote)(-?)$/.exec(kind);
   if (callout) {
     return wrap(start,end,left + "> [!" + callout[1] + "]" + callout[2] + "\n> ",text.replace(/\n/g,"\n> "),right);
   }
-  throw new Error("不支持的格式操作。");
+  throw new Error(t("不支持的格式操作。","This formatting action is unavailable."));
 }
 
 function tableAlignPlan(doc,range,align) {
-  const invalid = () => { throw Error("请在源码模式下把光标放入有表头和分隔行的表格单元格中。"); };
+  const invalid = () => { throw Error(t("请在源码模式下把光标放入有表头和分隔行的表格单元格中。","In Source mode, place the cursor in a table with a header and a separator row.")); };
   if (!["left","center","right","auto"].includes(align)) invalid();
   const cells = text => {
     if (/^(?:\t| {4}| {0,3}>)/.test(text)) return [];
@@ -5314,7 +5725,7 @@ function tableAlignPlan(doc,range,align) {
 }
 
 function imageSizeTarget(doc,range) {
-  const invalid = () => { throw Error("请将光标放在要调整的图片链接中，或单独一张图片所在的行。"); };
+  const invalid = () => { throw Error(t("请将光标放在要调整的图片链接中，或单独一张图片所在的行。","Place the cursor inside the image link or on a line containing only that image.")); };
   const anchor = range.anchor ?? range.from, head = range.head ?? range.to;
   const line = doc.lineAt(Math.min(anchor,head));
   if (Math.max(anchor,head) > line.to) invalid();
@@ -5361,7 +5772,7 @@ function imageSizeTarget(doc,range) {
       width = String(width ?? "").trim();
       height = String(height ?? "").trim();
       if ((height && !width) || [width,height].some(n => n && !/^[1-9]\d*$/.test(n))) {
-        throw Error("请填写正整数宽度，留空高度可等比缩放。清空两项可恢复原尺寸。");
+        throw Error(t("请填写正整数宽度，留空高度可等比缩放。清空两项可恢复原尺寸。","Enter a positive whole number for the width. Leave the height blank to keep the aspect ratio. Clear both fields to restore the original size."));
       }
       const insert = width ? pipe + width + (height ? "x" + height : "") : "";
       const map = pos => pos < from ? pos : pos >= to ? pos + insert.length - (to-from) : from+insert.length;
@@ -5387,22 +5798,22 @@ function styleRules(style) {
 }
 function styleTarget(doc,range) {
   const line = doc.lineAt(range.from);
-  if (range.to > line.to) throw Error("请在同一行内选择文字。");
+  if (range.to > line.to) throw Error(t("请在同一行内选择文字。","Select text on a single line."));
   for (const m of line.text.matchAll(/<span style="([^"]+)">([^<]+)<\/span>/g)) {
     const from = line.from + m.index, to = from + m[0].length;
     const start = from + m[0].indexOf(">") + 1;
     if ((range.from < start || range.to > start+m[2].length) && (range.from !== from || range.to !== to)) continue;
     const style = Object.fromEntries(m[1].split("; ").map(s => s.split(": ")));
-    if (styleRules(style) !== m[1]) throw Error("这段文字已有其他 HTML 样式，请在源码中编辑。");
+    if (styleRules(style) !== m[1]) throw Error(t("这段文字已有其他 HTML 样式，请在源码中编辑。","This text already has other HTML styles. Edit them in Source mode."));
     return {from,to,text:m[2],style};
   }
   const text = doc.sliceString(range.from,range.to);
   return {from:range.from,to:range.to,text,style:null};
 }
 function ensurePlainText(target) {
-  if (!target.text.trim()) throw Error("请先选中一段文字。");
+  if (!target.text.trim()) throw Error(t("请先选中一段文字。","Select some text first."));
   if (/[<>\x60]|\[\[|\]\(|\*\*|~~|==|%%/.test(target.text)) {
-    throw Error("请选择纯文字，不要包含链接、代码或已有的格式标记。");
+    throw Error(t("请选择纯文字，不要包含链接、代码或已有的格式标记。","Select plain text without links, code, or formatting marks."));
   }
 }
 function stylePlan(target,style) {
@@ -5420,7 +5831,7 @@ class TextStyleDialog extends Modal {
     this.submit = submit;
   }
   onOpen() {
-    this.setTitle("文字样式");
+    this.setTitle(t("文字样式","Text style"));
     const el = this.contentEl;
     el.addClass("sj-style-dialog");
     const preview = el.createDiv({cls:"sj-style-preview"}).createSpan({text:this.target.text});
@@ -5428,11 +5839,11 @@ class TextStyleDialog extends Modal {
     const fields = el.createDiv();
     const draw = () => {
       fields.empty();
-      for (const [key,name] of [["color","文字颜色"],["background-color","高亮底色"]]) {
+      for (const [key,name] of [["color",t("文字颜色","Text color")],["background-color",t("高亮底色","Highlight")]]) {
         const group = fields.createDiv({cls:"sj-swatches"});
         group.createSpan({text:name});
-        for (const [label,value] of [["默认",""],["灰","#828894"],["红","#e35454"],["橙","#e17d28"],
-            ["黄","#dca515"],["绿","#24976b"],["蓝","#4285dc"],["紫","#9761dc"]]) {
+        for (const [label,value] of [[t("默认","Default"),""],[t("灰","Gray"),"#828894"],[t("红","Red"),"#e35454"],[t("橙","Orange"),"#e17d28"],
+            [t("黄","Yellow"),"#dca515"],[t("绿","Green"),"#24976b"],[t("蓝","Blue"),"#4285dc"],[t("紫","Purple"),"#9761dc"]]) {
           const val = value && key === "background-color" ? value + "55" : value;
           const swatch = group.createEl("button",{attr:{type:"button","aria-label":name+" · "+label,
             title:label,"aria-pressed":String((this.style[key] || "") === val)}});
@@ -5445,17 +5856,17 @@ class TextStyleDialog extends Modal {
           };
         }
       }
-      new Setting(fields).setName("字号").addDropdown(select => {
-        select.addOption("","跟随正文");
+      new Setting(fields).setName(t("字号","Font size")).addDropdown(select => {
+        select.addOption("",t("跟随正文","Body text"));
         for (const pct of [85,110,125,150,175,200]) select.addOption(pct+"%",pct+"%");
         select.setValue(this.style["font-size"] || "").onChange(v => { this.style["font-size"] = v; refresh(); });
       });
-      new Setting(fields).setName("位置").addDropdown(select => {
-        select.addOption("","正常").addOption("super","上标").addOption("sub","下标");
+      new Setting(fields).setName(t("位置","Position")).addDropdown(select => {
+        select.addOption("",t("正常","Normal")).addOption("super",t("上标","Superscript")).addOption("sub",t("下标","Subscript"));
         select.setValue(this.style["vertical-align"] || "").onChange(v => { this.style["vertical-align"] = v; refresh(); });
       });
       const row = fields.createDiv({cls:"sj-style-switches"});
-      for (const [key,value,label] of [["font-weight","bold","加粗"],["font-style","italic","斜体"],["text-decoration","underline","下划线"]]) {
+      for (const [key,value,label] of [["font-weight","bold",t("加粗","Bold")],["font-style","italic",t("斜体","Italic")],["text-decoration","underline",t("下划线","Underline")]]) {
         const btn = row.createEl("button",{text:label,attr:{type:"button","aria-pressed":String(!!this.style[key])}});
         btn.style.setProperty(key,value);
         btn.onclick = () => {
@@ -5467,11 +5878,11 @@ class TextStyleDialog extends Modal {
       refresh();
     };
     draw();
-    el.createDiv({cls:"sj-tools-desc",text:"样式会以 HTML 写入所选文字。再次打开可修改或还原，阅读视图中可看排版效果。"});
+    el.createDiv({cls:"sj-tools-desc",text:t("样式会以 HTML 写入所选文字。再次打开可修改或还原，阅读视图中可看排版效果。","Styles are saved as HTML in your note. Reopen this dialog to change or reset them. Switch to Reading view to see the result.")});
     const foot = el.createDiv({cls:"modal-button-container"});
-    button(foot,"还原样式",() => { this.style = {}; draw(); });
-    button(foot,"取消",() => this.close());
-    button(foot,"应用",() => {
+    button(foot,t("还原样式","Reset style"),() => { this.style = {}; draw(); });
+    button(foot,t("取消","Cancel"),() => this.close());
+    button(foot,t("应用","Apply"),() => {
       this.close();
       this.submit(stylePlan(this.target,this.style));
     },{cls:"mod-cta"});
@@ -5482,7 +5893,7 @@ class TextStyleDialog extends Modal {
 class ImageSizeDialog extends Modal {
   constructor(app,target,submit) { super(app); this.target = target; this.submit = submit; }
   onOpen() {
-    this.setTitle("调整图片尺寸");
+    this.setTitle(t("调整图片尺寸","Resize image"));
     const form = this.contentEl.createEl("form",{cls:"sj-style-dialog"});
     const row = form.createDiv({cls:"sj-image-dims"});
     const field = (text,value,placeholder) => {
@@ -5491,16 +5902,16 @@ class ImageSizeDialog extends Modal {
       input.value = value;
       return input;
     };
-    const width = field("宽度（像素）",this.target.width,"原始宽度");
-    const height = field("高度（像素）",this.target.height,"等比例");
+    const width = field(t("宽度（像素）","Width (px)"),this.target.width,t("原始宽度","Original width"));
+    const height = field(t("高度（像素）","Height (px)"),this.target.height,t("等比例","Automatic"));
     const presets = form.createDiv({cls:"sj-style-switches"});
     for (const size of ["","240","480","720","960"]) {
-      button(presets,size || "恢复原图",() => { width.value = size; height.value = ""; });
+      button(presets,size || t("恢复原图","Original size"),() => { width.value = size; height.value = ""; });
     }
-    form.createDiv({cls:"sj-tools-desc",text:"只填宽度会等比例缩放。只更改笔记中的显示尺寸，保留原图片文件。"});
+    form.createDiv({cls:"sj-tools-desc",text:t("只填宽度会等比例缩放。只更改笔记中的显示尺寸，保留原图片文件。","Enter only the width to keep the aspect ratio. This changes the display size in your note and leaves the image file untouched.")});
     const foot = form.createDiv({cls:"modal-button-container"});
-    button(foot,"取消",() => this.close());
-    foot.createEl("button",{cls:"mod-cta",text:"应用",attr:{type:"submit"}});
+    button(foot,t("取消","Cancel"),() => this.close());
+    foot.createEl("button",{cls:"mod-cta",text:t("应用","Apply"),attr:{type:"submit"}});
     form.onsubmit = event => {
       event.preventDefault();
       try {
@@ -5519,19 +5930,19 @@ function copiedFormat(doc,range) {
   const target = styleTarget(doc,range);
   if (target.style) return {style:target.style};
   const markers = ["highlight","strike","bold","italic","code"].filter(key => inlineSpan(doc,range,key));
-  if (!markers.length) throw Error("请将光标放在加粗、斜体、高亮、删除线、行内代码或自定义样式的文字里。");
+  if (!markers.length) throw Error(t("请将光标放在加粗、斜体、高亮、删除线、行内代码或自定义样式的文字里。","Place the cursor in bold, italic, highlighted, struck-through, or styled text, or in inline code."));
   return {markers};
 }
 
 function paintFormat(doc,range,brush) {
-  if (!brush) throw Error("请先用格式刷复制格式。");
+  if (!brush) throw Error(t("请先用格式刷复制格式。","Copy formatting with the format painter first."));
   const target = styleTarget(doc,range);
   ensurePlainText(target);
   if (target.style && range.from !== range.to && doc.sliceString(range.from,range.to) !== target.text &&
-      (range.from !== target.from || range.to !== target.to)) throw Error("请选择这段样式的完整文字。");
+      (range.from !== target.from || range.to !== target.to)) throw Error(t("请选择这段样式的完整文字。","Select the entire styled text."));
   if (brush.style) return stylePlan(target,brush.style);
   const keys = brush.markers.filter(id => target.style || !inlineSpan(doc,range,id));
-  if (!keys.length) throw Error("选中文字已使用相同的格式。");
+  if (!keys.length) throw Error(t("选中文字已使用相同的格式。","The selection already has this formatting."));
   const left = keys.map(id => INLINE[id]).join("");
   const right = keys.reverse().map(id => INLINE[id]).join("");
   return editPlan(target.from,target.to,left+target.text+right,left.length,left.length+target.text.length);
@@ -5543,7 +5954,7 @@ class MoreTools {
     const {toolbar,more} = panel;
     const doc = more.ownerDocument;
     const win = doc.defaultView;
-    const box = doc.body.createDiv({cls:"sj-tools-popup",attr:{role:"dialog","aria-label":"更多格式"}});
+    const box = doc.body.createDiv({cls:"sj-tools-popup",attr:{role:"dialog","aria-label":t("更多格式","More formatting options")}});
     this.box = box;
     this.panel = panel;
     this.scope = new win.AbortController();
@@ -5561,15 +5972,15 @@ class MoreTools {
     position();
     const search = box.createDiv({cls:"sj-tools-find"});
     setIcon(search.createSpan(),"search");
-    const input = search.createEl("input",{type:"text",attr:{placeholder:"搜索格式与命令","aria-label":"搜索格式与命令",spellcheck:"false"}});
+    const input = search.createEl("input",{type:"text",attr:{placeholder:t("搜索格式与命令","Search tools and commands"),"aria-label":t("搜索格式与命令","Search tools and commands"),spellcheck:"false"}});
     const list = box.createDiv({cls:"sj-tools-options"});
     const {bar,menu} = toolbar.layout;
     const overflow = bar.filter(key => panel.controls.get(key)?.hidden);
     const render = () => {
       const query = input.value.trim().toLocaleLowerCase();
       list.empty();
-      const groups = query ? [["搜索结果",[...menu,...bar]]] :
-        [["折叠的工具栏按钮",overflow],[overflow.length ? "更多操作" : "",menu]];
+      const groups = query ? [[t("搜索结果","Search results"),[...menu,...bar]]] :
+        [[t("折叠的工具栏按钮","Toolbar overflow"),overflow],[overflow.length ? t("更多操作","More actions") : "",menu]];
       for (const [label,keys] of groups) {
         if (!keys.length) continue;
         if (!query && label) list.createDiv({cls:"sj-tools-caption",text:label});
@@ -5584,20 +5995,20 @@ class MoreTools {
           run.createSpan({cls:"sj-tool-name",text:item.label});
           if (TOOL_POPUPS.has(key)) setIcon(run.createSpan({cls:"sj-tool-icon"}),"chevron-right");
           run.onclick = () => { this.hide(); panel.act(key); };
-          const pin = button(row,pinned ? "移到更多菜单" : "固定到工具栏",() => {
+          const pin = button(row,pinned ? t("移到更多菜单","Move to More") : t("固定到工具栏","Pin to toolbar"),() => {
             this.hide();
             toolbar.move(key,pinned ? "menu" : "bar");
           },{cls:"sj-tool-btn sj-tools-pin",icon:pinned ? "pin-off" : "pin",iconOnly:true});
           pin.onmousedown = ev => ev.preventDefault();
         }
       }
-      if (!list.childElementCount) list.createDiv({cls:"sj-tools-empty",text:query ? "没有匹配的操作" : "从自定义设置中添加操作"});
+      if (!list.childElementCount) list.createDiv({cls:"sj-tools-empty",text:query ? t("没有匹配的操作","No matching actions") : t("从自定义设置中添加操作","Customize the toolbar to add actions.")});
       list.scrollTop = 0;
     };
     input.oninput = render;
     render();
     const footer = box.createDiv({cls:"sj-tools-foot"});
-    button(footer,"自定义工具栏",() => { this.hide(); toolbar.customize(); },
+    button(footer,t("自定义工具栏","Customize toolbar"),() => { this.hide(); toolbar.customize(); },
       {cls:"sj-tools-text",icon:"sliders-horizontal"});
     box.onkeydown = event => {
       if (event.isComposing) return;
@@ -5644,10 +6055,10 @@ class FormatPanel {
     this.dom = view.dom.ownerDocument.createElement("div");
     this.dom.className = "sj-format";
     this.dom.setAttr("role","toolbar");
-    this.dom.setAttr("aria-label","Markdown 格式工具栏");
     this.controls = new Map();
     this.buildButtons();
     toolbar.panels.add(this);
+
     this.dom.onkeydown = event => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -5665,6 +6076,7 @@ class FormatPanel {
   }
 
   buildButtons() {
+    this.dom.setAttr("aria-label",t("Markdown 格式工具栏","Markdown formatting toolbar"));
     this.menu?.hide();
     this.controls.clear();
     this.dom.empty();
@@ -5682,8 +6094,8 @@ class FormatPanel {
       if (item.unavailable) btn.addClass("sj-tool-offline");
       group = item.group;
     }
-    this.more = this.control("more","更多格式与设置","ellipsis");
-    this.control("hide","隐藏工具栏","panel-top-close").addClass("sj-f-hide");
+    this.more = this.control("more",t("更多格式与设置","More tools and settings"),"ellipsis");
+    this.control("hide",t("隐藏工具栏","Hide toolbar"),"panel-top-close").addClass("sj-f-hide");
     this.fit();
     this.reflect();
   }
@@ -5758,13 +6170,13 @@ class FormatPanel {
     const add = (name,icon,fn) => menu.addItem(item => item.setTitle(name).setIcon(icon).onClick(fn));
     const index = toolbar.layout.bar.indexOf(key);
     if (index !== -1) {
-      if (index > 0) add("向左移","arrow-left",() => toolbar.move(key,"bar",index-1));
-      if (index+1 < toolbar.layout.bar.length) add("向右移","arrow-right",() => toolbar.move(key,"bar",index+1));
-      add("移到更多菜单","list-plus",() => toolbar.move(key,"menu",0));
-      add(TOOLS.has(key) ? "隐藏此按钮" : "移除此命令","eye-off",() => toolbar.move(key,"hidden"));
+      if (index > 0) add(t("向左移","Move left"),"arrow-left",() => toolbar.move(key,"bar",index-1));
+      if (index+1 < toolbar.layout.bar.length) add(t("向右移","Move right"),"arrow-right",() => toolbar.move(key,"bar",index+1));
+      add(t("移到更多菜单","Move to More"),"list-plus",() => toolbar.move(key,"menu",0));
+      add(TOOLS.has(key) ? t("隐藏此按钮","Hide this button") : t("移除此命令","Remove this command"),"eye-off",() => toolbar.move(key,"hidden"));
       menu.addSeparator();
     }
-    add("自定义工具栏…","sliders-horizontal",() => toolbar.customize());
+    add(t("自定义工具栏…","Customize toolbar…"),"sliders-horizontal",() => toolbar.customize());
     menu.onHide(() => { if (this.menu === menu) this.menu = null; });
     menu.showAtMouseEvent(event);
   }
@@ -5788,25 +6200,25 @@ class FormatPanel {
     if (key === "heading") {
       const {doc,selection} = this.view.state;
       const level = lineParts(doc.lineAt(selection.main.from).text).heading?.[1].length || 0;
-      add("h0","正文","pilcrow",!level);
-      for (let i=1; i<=6; i++) add("h"+i,["","一级标题","二级标题","三级标题","四级标题","五级标题","六级标题"][i],"heading-"+i,i === level);
+      add("h0",t("正文","Paragraph"),"pilcrow",!level);
+      for (let i=1; i<=6; i++) add("h"+i,t(["","一级标题","二级标题","三级标题","四级标题","五级标题","六级标题"][i],"Heading "+i),"heading-"+i,i === level);
     } else if (key === "callout") {
-      const kinds = [["note","笔记","pencil"],["tip","提示","lightbulb"],["warning","警告","triangle-alert"],
-        ["question","问题","circle-help"],["example","示例","list"],["quote","摘录","quote"]];
+      const kinds = [["note",t("笔记","Note"),"pencil"],["tip",t("提示","Tip"),"lightbulb"],["warning",t("警告","Warning"),"triangle-alert"],
+        ["question",t("问题","Question"),"circle-help"],["example",t("示例","Example"),"list"],["quote",t("摘录","Quote"),"quote"]];
       for (const [id,name,icon] of kinds) add("callout:"+id,name,icon);
       menu.addSeparator();
-      for (const [id,name] of kinds) add("callout:"+id+"-","折叠"+name,"chevron-right");
+      for (const [id,name] of kinds) add("callout:"+id+"-",t("折叠","Collapsed ")+name,"chevron-right");
     } else if (key === "brush") {
-      add("brushCopy","复制文字格式","pipette");
+      add("brushCopy",t("复制文字格式","Copy formatting"),"pipette");
       if (this.toolbar.brush) {
-        add("brushApply",this.toolbar.brush.style ? "应用格式（HTML）" : "应用已复制的格式","paintbrush");
-        add("brushClear","清空格式刷","eraser");
+        add("brushApply",this.toolbar.brush.style ? t("应用格式（HTML）","Apply formatting (HTML)") : t("应用已复制的格式","Apply copied formatting"),"paintbrush");
+        add("brushClear",t("清空格式刷","Clear format painter"),"eraser");
       }
     } else if (key === "align") {
-      add("align:left","当前列左对齐","align-left");
-      add("align:center","当前列居中","align-center");
-      add("align:right","当前列右对齐","align-right");
-      add("align:auto","恢复默认对齐（源码）","rotate-ccw");
+      add("align:left",t("当前列左对齐","Align column left"),"align-left");
+      add("align:center",t("当前列居中","Center column"),"align-center");
+      add("align:right",t("当前列右对齐","Align column right"),"align-right");
+      add("align:auto",t("恢复默认对齐（源码）","Reset alignment (Source mode)"),"rotate-ccw");
     }
     anchor.setAttr("aria-expanded","true");
     menu.onHide(() => {
@@ -5821,15 +6233,15 @@ class FormatPanel {
     const app = this.toolbar.app;
     const command = lookupCommand(app,id);
     if (!command || !app.commands?.executeCommandById) {
-      if (required) throw Error("命令暂不可用，请检查对应插件是否已启用。");
+      if (required) throw Error(t("命令暂不可用，请检查对应插件是否已启用。","Command unavailable. Check that its plugin is enabled."));
       return false;
     }
     if (app.workspace.activeEditor?.editor !== info.editor) {
-      if (required) throw Error("请先在这篇笔记中放置光标，再执行命令。");
+      if (required) throw Error(t("请先在这篇笔记中放置光标，再执行命令。","Place the cursor in this note before running the command."));
       return false;
     }
-    if (command.checkCallback && !command.checkCallback(true)) throw Error("当前位置不能执行「" + command.name + "」。");
-    if (app.commands.executeCommandById(id) === false) throw Error("未能执行「" + command.name + "」。");
+    if (command.checkCallback && !command.checkCallback(true)) throw Error(t("当前位置不能执行「"+command.name+"」。","Cannot run “"+command.name+"” here."));
+    if (app.commands.executeCommandById(id) === false) throw Error(t("未能执行「"+command.name+"」。","Could not run “"+command.name+"”."));
     return true;
   }
 
@@ -5843,7 +6255,7 @@ class FormatPanel {
       if (key === "hide") {
         this.menu?.hide();
         this.toolbar.setEnabled(false);
-        new Notice("工具栏已隐藏。右键单击笔记正文可重新显示。",3500);
+        new Notice(t("工具栏已隐藏。右键单击笔记正文可重新显示。","Toolbar hidden. Right-click in the editor to show it again."),3500);
         return;
       }
       if (readOnly || !info?.editor || !info.file) return;
@@ -5855,18 +6267,18 @@ class FormatPanel {
       if (key === "undo" || key === "redo") return info.editor[key]();
       if (key.startsWith("align:") && inCell) {
         const alignment = key.slice(6);
-        if (alignment === "auto") throw Error("请切换到源码模式，选中目标列后恢复默认对齐。");
+        if (alignment === "auto") throw Error(t("请切换到源码模式，选中目标列后恢复默认对齐。","Switch to Source mode and select a column to reset its alignment."));
         return this.runCommand("editor:table-col-align-" + alignment,info,true);
       }
       let native = NATIVE_ACTIONS[key];
       if (/^h[0-6]$/.test(key)) native = "set-heading-" + key[1];
       if (key === "table" && selection.main.empty && !inCell) native = "insert-table";
-      if (key === "clearFormat" && !inCell && selection.main.empty) throw Error("请先选中需要清除格式的文字。");
+      if (key === "clearFormat" && !inCell && selection.main.empty) throw Error(t("请先选中需要清除格式的文字。","Select the text to clear formatting from."));
       if (native && this.runCommand("editor:" + native,info,key === "clearFormat")) return;
-      if (inCell) throw Error("请把光标移到表格外再执行这项操作。");
+      if (inCell) throw Error(t("请把光标移到表格外再执行这项操作。","Move the cursor outside the table first."));
       if (EDITOR_ACTIONS.has(key)) return info.editor.exec(key);
       if (selection.ranges.length !== 1) {
-        new Notice("请先保留一个选区，可以一次选中多行。");
+        new Notice(t("请先保留一个选区，可以一次选中多行。","Use a single selection. It can span multiple lines."));
         return;
       }
       const range = selection.main;
@@ -5875,7 +6287,7 @@ class FormatPanel {
         const submit = plan => {
           if (this.closed || view.state.doc !== doc || view.state.readOnly ||
               view.state.field(editorInfoField,false)?.file !== file) {
-            new Notice("笔记已切换或修改，请重新选择要编辑的内容。");
+            new Notice(t("笔记已切换或修改，请重新选择要编辑的内容。","The active note or its contents changed. Select the text again."));
             return;
           }
           this.apply(plan);
@@ -5887,12 +6299,12 @@ class FormatPanel {
       }
       if (key === "brushCopy") {
         this.toolbar.brush = copiedFormat(doc,range);
-        new Notice("格式已复制。选中目标文字，再用格式刷应用。",3000);
+        new Notice(t("格式已复制。选中目标文字，再用格式刷应用。","Formatting copied. Select the text and use the format painter to apply it."),3000);
         return;
       }
       if (key === "brushClear") {
         this.toolbar.brush = null;
-        new Notice("已清空格式刷",1500);
+        new Notice(t("已清空格式刷","Format painter cleared"),1500);
         return;
       }
       if (key === "brushApply") return this.apply(paintFormat(doc,range,this.toolbar.brush));
@@ -5900,13 +6312,13 @@ class FormatPanel {
         const file = info.file;
         const text = doc.sliceString(range.from,range.to);
         if (text.includes("\n")) {
-          new Notice("请选择一行内的文字作为链接名称。");
+          new Notice(t("请选择一行内的文字作为链接名称。","Select text on one line for the link label."));
           return;
         }
         const insert = value => {
           if (this.closed || view.state.doc !== doc || view.state.readOnly ||
               view.state.field(editorInfoField,false)?.file !== file) {
-            new Notice("原笔记已切换或修改，请重新插入链接。");
+            new Notice(t("原笔记已切换或修改，请重新插入链接。","The active note or its contents changed. Insert the link again."));
             return;
           }
           this.apply(editPlan(range.from,range.to,value,value.length));
@@ -5934,13 +6346,14 @@ class FormatPanel {
 
 // JotElm privacy start
 // A local UI guard only. Never writes to the protected folder or changes vault settings.
+
 const privacyByApp = new WeakMap();
 const GUARD_KEY = "roadmap-journal:folder-privacy-v1";
 const SPACE_VIEW = "roadmap-journal-private-space";
 const insideFolder = (path,root) => path === root || path.startsWith(root + "/");
 const hiddenPath = (app,path) => privacyByApp.get(app)?.locked(path) || "";
 function checkAccess(app,path) {
-  if (hiddenPath(app,path)) throw Error("请先在左侧解锁文件夹。");
+  if (hiddenPath(app,path)) throw Error(t("请先在左侧解锁文件夹。","Unlock the folder in the file explorer first."));
 }
 
 async function accessCode(password,salt) {
@@ -5986,17 +6399,17 @@ class FolderPrivacy extends Component {
   async apply(path,mode,current,password,valid=()=>true) {
     const rule=this.rules.get(path), epoch=this.epoch;
     if (!path || path==="/" || !["unlock","set","change","remove"].includes(mode) ||
-      (mode==="set")===Boolean(rule)) throw Error("文件夹状态已变化，请重新操作。");
+      (mode==="set")===Boolean(rule)) throw Error(t("文件夹状态已变化，请重新操作。","The folder state changed. Try again."));
     const parent=this.locked(path);
-    if (parent && parent!==path) throw Error("请先解锁上级文件夹。");
-    if (rule && (!current || await accessCode(current,rule.salt)!==rule.hash)) throw Error("密码不正确。");
+    if (parent && parent!==path) throw Error(t("请先解锁上级文件夹。","Unlock the parent folder first."));
+    if (rule && (!current || await accessCode(current,rule.salt)!==rule.hash)) throw Error(t("密码不正确。","Incorrect password."));
     const next=new Map(this.rules);
     if (mode==="set" || mode==="change") {
-      if (!password || password.trim().length<4) throw Error("访问密码至少 4 位。");
+      if (!password || password.trim().length<4) throw Error(t("访问密码至少 4 位。","Use at least 4 characters for the access password."));
       const salt=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
       next.set(path,{path,salt,hash:await accessCode(password,salt)});
     } else if (mode==="remove") next.delete(path);
-    if (epoch!==this.epoch || !valid()) throw Error("操作已取消，请重试。");
+    if (epoch!==this.epoch || !valid()) throw Error(t("操作已取消，请重试。","Action canceled. Try again."));
     this.epoch++;
     if (mode==="unlock") {
       this.unlocked.add(path);
@@ -6044,15 +6457,15 @@ class FolderPrivacy extends Component {
     const folder=this.app.vault.getAbstractFileByPath(path);
     if (!(folder instanceof TFolder)) return;
     if (this.encryption?.roots.has(path)) return this.cipherDialog(folder,"unlock",after);
-    const titles={set:"设置访问密码",unlock:"解锁文件夹",change:"修改访问密码",remove:"移除访问密码"};
+    const titles={set:t("设置访问密码","Set access password"),unlock:t("解锁文件夹","Unlock folder"),change:t("修改访问密码","Change access password"),remove:t("移除访问密码","Remove access password")};
     const dialog=new PrivacyPrompt(this.app,{
       title:titles[mode],label:path,current:mode!=="set",fresh:mode==="set" || mode==="change",
-      hint:mode==="unlock"?"": "仅在本机防误看，不加密文件。系统文件管理器、Obsidian 原生搜索及其他插件仍可能显示内容。",
-      action:{set:"设置并锁定",unlock:"解锁",change:"更新并锁定",remove:"移除密码"}[mode],
+      hint:mode==="unlock"?"": t("仅在本机防误看，不加密文件。系统文件管理器、Obsidian 原生搜索及其他插件仍可能显示内容。","This only hides files on this device. Files remain unencrypted and may still appear in your file manager, Obsidian search, and other plugins."),
+      action:{set:t("设置并锁定","Set password and lock"),unlock:t("解锁","Unlock"),change:t("更新并锁定","Update and lock"),remove:t("移除密码","Remove password")}[mode],
       submit:async (old,pw,alive)=>{
         await this.apply(path,mode,old,pw,()=>alive() && this.app.vault.getAbstractFileByPath(path)===folder);
         if (mode==="unlock") after?.();
-        else new Notice(mode==="remove"?"已移除访问密码":"文件夹已锁定");
+        else new Notice(mode==="remove"?t("已移除访问密码","Access password removed"):t("文件夹已锁定","Folder locked"));
       }
     });
     this.dialog=dialog;
@@ -6064,33 +6477,33 @@ class FolderPrivacy extends Component {
     const enc=this.encryption;
     const path=folder.path;
     const creating=mode==="encrypt",remove=mode==="decrypt",change=mode==="change";
-    const title={encrypt:"加密文件夹",unlock:"解锁加密文件夹",change:"修改加密密码",decrypt:"永久解除加密"}[mode];
+    const title={encrypt:t("加密文件夹","Encrypt folder"),unlock:t("解锁加密文件夹","Unlock encrypted folder"),change:t("修改加密密码","Change encryption password"),decrypt:t("永久解除加密","Remove encryption permanently")}[mode];
     let meter;
     const count=enc.files(path).length;
     const hint=creating?
-      "原地加密此目录及子目录中 Obsidian 识别的文件和附件。文件名仍可见。隐藏文件、目录外附件、历史版本和缓存不受保护。请保留 JotElm.folderkey，勿直接编辑密文。":
-      remove?"将全部密文恢复成普通文件并移除密钥。之后新增文件也不再加密。":
-      change?"新密码至少 10 位。请重新备份整个文件夹，旧备份仍可用旧密码打开。":
-      (enc.alerted.has(path)?"上次转换未完成或检测到明文，请保持备份。":"")+"解锁后 Obsidian 可读取内容，磁盘上的原文件仍是密文。新放入的明文会一并加密。";
+      t("原地加密此目录及子目录中 Obsidian 识别的文件和附件。文件名仍可见。隐藏文件、目录外附件、历史版本和缓存不受保护。请保留 JotElm.folderkey，勿直接编辑密文。","Encrypt the files and attachments Obsidian recognizes in this folder and its subfolders, in place. File names remain visible. Hidden files, external attachments, version history, and caches stay unprotected. Keep JotElm.folderkey and never edit encrypted files directly."):
+      remove?t("将全部密文恢复成普通文件并移除密钥。之后新增文件也不再加密。","This restores all encrypted files to plain text and removes the key. New files will no longer be encrypted."):
+      change?t("新密码至少 10 位。请重新备份整个文件夹，旧备份仍可用旧密码打开。","Use at least 10 characters. Back up the entire folder again. Old backups still use the previous password."):
+      (enc.alerted.has(path)?t("上次转换未完成或检测到明文，请保持备份。","The last conversion was interrupted or unencrypted data was found. Keep your backup. "):"")+t("解锁后 Obsidian 可读取内容，磁盘上的原文件仍是密文。新放入的明文会一并加密。","After unlocking, Obsidian can read the files while they remain encrypted on disk. Newly added unencrypted files will also be encrypted.");
     const dlg=new PrivacyPrompt(this.app,{
-      title,label:path+" · "+count+" 个文件",current:!creating,fresh:creating || change,
+      title,label:path+" · "+count+t(" 个文件",count===1?" file":" files"),current:!creating,fresh:creating || change,
       folderCipher:true,danger:remove,hint,
       extra:form=>{
         if (creating || remove) {
           const label=form.createEl("label",{cls:"sj-space-copy"});
           label.createEl("input",{attr:{type:"checkbox",required:""}});
-          label.createSpan({text:creating?"已备份原件并暂停同步，明白忘记密码无法恢复":"已备份，确认恢复为明文"});
+          label.createSpan({text:creating?t("已备份原件并暂停同步，明白忘记密码无法恢复","I backed up the originals, paused sync, and understand that a lost password cannot be recovered."):t("已备份，确认恢复为明文","I have a backup and want to restore unencrypted files.")});
         }
         meter=form.createDiv({cls:"sj-lock-hint",attr:{"aria-live":"polite"}});
       },
-      action:creating?"确认加密":remove?"恢复明文":change?"更新密码":"解锁",
+      action:creating?t("确认加密","Encrypt and lock"):remove?t("恢复明文","Restore unencrypted files"):change?t("更新密码","Update password"):t("解锁","Unlock"),
       submit:async (old,pw,alive)=>{
-        meter.setText("正在验证，请保持窗口打开…");
+        meter.setText(t("正在验证，请保持窗口打开…","Verifying… Keep this window open."));
         try {
-          await enc.configure(folder,mode,old,pw,alive,(i,n)=>meter.setText("正在核对文件 "+i+" / "+n));
+          await enc.configure(folder,mode,old,pw,alive,(i,n)=>meter.setText(t("正在核对文件 ","Checking file ")+i+" / "+n));
         } finally {meter.empty();}
         if (mode==="unlock") after?.();
-        else new Notice(creating?"加密完成，已锁定文件夹。":remove?"文件夹已恢复为明文。":"加密密码已更新。");
+        else new Notice(creating?t("加密完成，已锁定文件夹。","Encryption complete. Folder locked."):remove?t("文件夹已恢复为明文。","Folder decrypted."):t("加密密码已更新。","Encryption password updated."));
       }
     });
     this.dialog=dlg;
@@ -6105,25 +6518,25 @@ class FolderPrivacy extends Component {
     const root=enc.pathFor(p);
     if (root) {
       const target=this.app.vault.getAbstractFileByPath(root);
-      if (enc.alerted.has(root)) add("核对未完成的加密","triangle-alert",()=>this.cipherDialog(target,"unlock"));
-      if (locked) add("解锁加密文件夹","lock-open",()=>this.request(root,"unlock"));
-      else add("立即锁定加密文件夹","lock",()=>this.lock(root));
+      if (enc.alerted.has(root)) add(t("核对未完成的加密","Review incomplete encryption"),"triangle-alert",()=>this.cipherDialog(target,"unlock"));
+      if (locked) add(t("解锁加密文件夹","Unlock encrypted folder"),"lock-open",()=>this.request(root,"unlock"));
+      else add(t("立即锁定加密文件夹","Lock encrypted folder now"),"lock",()=>this.lock(root));
       if (root===p) {
-        add("修改加密密码","key-round",()=>this.cipherDialog(target,"change"));
-        add("永久解除加密","shield-off",()=>this.cipherDialog(target,"decrypt"));
+        add(t("修改加密密码","Change encryption password"),"key-round",()=>this.cipherDialog(target,"change"));
+        add(t("永久解除加密","Remove encryption permanently"),"shield-off",()=>this.cipherDialog(target,"decrypt"));
       }
       return;
     }
-    if (locked) add("解锁文件夹","lock-open",()=>this.request(locked,"unlock"));
-    else if (this.rules.has(p)) add("立即锁定文件夹","lock",()=>this.lock(p));
+    if (locked) add(t("解锁文件夹","Unlock folder"),"lock-open",()=>this.request(locked,"unlock"));
+    else if (this.rules.has(p)) add(t("立即锁定文件夹","Lock folder now"),"lock",()=>this.lock(p));
     else if (!enc.related(p)) {
-      add("设置访问密码","lock",()=>this.request(p,"set"));
+      add(t("设置访问密码","Set access password"),"lock",()=>this.request(p,"set"));
       if (![...this.rules.keys()].some(x=>insideFolder(x,p) || insideFolder(p,x)))
-        add("加密文件夹","shield-check",()=>this.cipherDialog(folder,"encrypt"));
+        add(t("加密文件夹","Encrypt folder"),"shield-check",()=>this.cipherDialog(folder,"encrypt"));
     }
     if (this.rules.has(p) && (!locked || locked===p)) {
-      add("修改访问密码","key-round",()=>this.request(p,"change"));
-      add("移除访问密码","shield-off",()=>this.request(p,"remove"));
+      add(t("修改访问密码","Change access password"),"key-round",()=>this.request(p,"change"));
+      add(t("移除访问密码","Remove access password"),"shield-off",()=>this.request(p,"remove"));
     }
   }
   onload() {
@@ -6133,8 +6546,8 @@ class FolderPrivacy extends Component {
     const {workspace,vault}=this.app;
     this.plugin.registerView(SPACE_VIEW,leaf=>new PrivateSpace(leaf,this));
     this.plugin.registerExtensions(["jotelm"],SPACE_VIEW);
-    this.plugin.addCommand({id:"private-spaces",name:"打开旧版私密空间或恢复加密副本",callback:()=>new SpacePicker(this).open()});
-    this.plugin.addCommand({id:"privacy-lock",name:"立即锁定所有文件夹和私密空间",callback:()=>this.lock()});
+    localizedCommand(this.plugin,{id:"private-spaces",name:() => t("打开旧版私密空间或恢复加密副本","Open a legacy private space or recover an encrypted copy"),callback:()=>new SpacePicker(this).open()});
+    localizedCommand(this.plugin,{id:"privacy-lock",name:() => t("立即锁定所有文件夹和私密空间","Lock all folders and private spaces now"),callback:()=>this.lock()});
     this.registerEvent(workspace.on("file-menu",(menu,file)=>{
       if (file instanceof TFolder) this.menu(menu,file);
     }));
@@ -6188,10 +6601,11 @@ class FolderPrivacy extends Component {
       row.classList.toggle("sj-guard-locked",closed);
       const badge=row.querySelector(":scope > .sj-guard-badge");
       const badgeState=pending?state+"-pending":state;
-      if ((badge?.dataset.state||"")===badgeState) continue;
+      if ((badge?.dataset.state||"")===badgeState && (!badge || badge.lang===t("zh","en"))) continue;
       badge?.remove();
       if (state) {
-        const icon=row.createSpan({cls:"sj-guard-badge",attr:{"data-state":badgeState,title:pending?"需要核对，文件夹可能含明文。请解锁以继续。":(encrypted?"文件加密 · ":"访问密码 · ")+(closed?"已锁定，点击解锁":"已解锁，右键可重新锁定")}});
+        const icon=row.createSpan({cls:"sj-guard-badge",attr:{"data-state":badgeState,title:pending?t("需要核对，文件夹可能含明文。请解锁以继续。","This folder may contain unencrypted files. Unlock it to review them."):(encrypted?t("文件加密 · ","Encryption · "):t("访问密码 · ","Access password · "))+(closed?t("已锁定，点击解锁","Locked. Click to unlock."):t("已解锁，右键可重新锁定","Unlocked. Right-click to lock again."))}});
+        icon.lang=t("zh","en");
         setIcon(icon,pending?"triangle-alert":encrypted?(closed?"shield":"shield-check"):(closed?"lock":"lock-open"));
       }
     }
@@ -6220,17 +6634,18 @@ class FolderPrivacy extends Component {
       if (view instanceof PrivateSpace && view.store && !view.sealing) view.seal();
       masked.add(el);
       const old=this.covers.get(el);
-      if (old?.root===root && old.panel.isConnected) return;
+      if (old?.root===root && old.panel.isConnected && old.panel.lang===t('zh','en')) return;
       old?.panel.remove();
       const panel=el.ownerDocument.createElement("div");
       panel.className="sj-privacy-cover";
+      panel.lang=t("zh","en");
       el.after(panel);
       const original=old?.original ?? el.inert;
       el.inert=true;
       el.classList.add("sj-privacy-covered");
       setIcon(panel.createSpan(),"lock");
-      panel.createEl("strong",{text:"文件夹已锁定"});
-      button(panel,"输入密码",()=>this.request(root,"unlock"),{cls:"mod-cta"});
+      panel.createEl("strong",{text:t("文件夹已锁定","Folder locked")});
+      button(panel,t("输入密码","Enter password"),()=>this.request(root,"unlock"),{cls:"mod-cta"});
       this.covers.set(el,{panel,root,original});
     });
     for (const [el,cover] of this.covers) if (!masked.has(el)) this.uncover(el,cover);
@@ -6283,18 +6698,18 @@ class PrivateStore {
 
   static copy(notes) {
     const ids = new Set();
-    if (!Array.isArray(notes)) throw Error("私密笔记列表无效。");
+    if (!Array.isArray(notes)) throw Error(t("私密笔记列表无效。","Invalid private note list."));
     return Array.from(notes,n => {
       if (!n || typeof n.id!=="string" || !n.id || ids.has(n.id) ||
           typeof n.title!=="string" || typeof n.body!=="string" ||
-          !Number.isSafeInteger(n.updated) || n.updated<0) throw Error("私密笔记格式无效。");
+          !Number.isSafeInteger(n.updated) || n.updated<0) throw Error(t("私密笔记格式无效。","Invalid private note format."));
       ids.add(n.id);
       return {id:n.id,title:n.title,body:n.body,updated:n.updated};
     });
   }
 
   static async derive(password,salt) {
-    if (typeof password!=="string" || !password.trim()) throw Error("请输入私密空间密码。");
+    if (typeof password!=="string" || !password.trim()) throw Error(t("请输入私密空间密码。","Enter the private space password."));
     const bytes = new TextEncoder().encode(password);
     try {
       const secret = await crypto.subtle.importKey("raw",bytes,"PBKDF2",false,["deriveKey"]);
@@ -6320,7 +6735,7 @@ class PrivateStore {
   }
 
   static async create(vault,path,password,notes=[]) {
-    if (!/\.jotelm$/i.test(path)) throw Error("私密空间须使用 .jotelm 扩展名。");
+    if (!/\.jotelm$/i.test(path)) throw Error(t("私密空间须使用 .jotelm 扩展名。","Private spaces must use the .jotelm extension."));
     const snapshot = this.copy(notes);
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const key = await this.derive(password,salt);
@@ -6338,38 +6753,38 @@ class PrivateStore {
       salt = this.decode(data.salt,16);
       iv = this.decode(data.iv,12);
       ciphertext = this.decode(data.ciphertext);
-    } catch { throw Error("私密空间文件损坏或版本不支持。"); }
+    } catch { throw Error(t("私密空间文件损坏或版本不支持。","This private space is damaged or uses an unsupported version.")); }
     const key = await this.derive(password,salt);
     let bytes;
     try {
       bytes = new Uint8Array(await crypto.subtle.decrypt(this.params(salt,iv),key,ciphertext));
       const notes = this.copy(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));
       return new PrivateStore(vault,file,raw,salt,key,notes);
-    } catch { throw Error("密码错误或私密空间文件已损坏。"); }
+    } catch { throw Error(t("密码错误或私密空间文件已损坏。","Incorrect password or damaged private space.")); }
     finally { bytes?.fill(0); }
   }
 
   save(notes) { return this.write(notes,null); }
   async saveCopy(path,notes) {
-    if (!/\.jotelm$/i.test(path)) throw Error("私密空间须使用 .jotelm 扩展名。");
-    if (!this.key) throw Error("私密空间已锁定。");
-    if (this.saving) throw Error("正在保存，请稍后重试。");
+    if (!/\.jotelm$/i.test(path)) throw Error(t("私密空间须使用 .jotelm 扩展名。","Private spaces must use the .jotelm extension."));
+    if (!this.key) throw Error(t("私密空间已锁定。","Private space locked."));
+    if (this.saving) throw Error(t("正在保存，请稍后重试。","Saving. Try again shortly."));
     this.saving = true;
     try {
       const raw = await PrivateStore.seal(PrivateStore.copy(notes),this.key,this.salt);
-      if (!this.key) throw Error("私密空间已锁定，未写入。");
+      if (!this.key) throw Error(t("私密空间已锁定，未写入。","The private space is locked. No changes were written."));
       return await this.vault.create(path,raw);
     } finally { this.saving = false; }
   }
 
   changePassword(newPassword) {
-    if (typeof newPassword!=="string") return Promise.reject(Error("请输入新密码。"));
+    if (typeof newPassword!=="string") return Promise.reject(Error(t("请输入新密码。","Enter a new password.")));
     return this.write(this.notes,newPassword);
   }
 
   async write(notes,password) {
-    if (!this.key) throw Error("私密空间已锁定。");
-    if (this.saving) throw Error("正在保存，请稍后重试。");
+    if (!this.key) throw Error(t("私密空间已锁定。","Private space locked."));
+    if (this.saving) throw Error(t("正在保存，请稍后重试。","Saving. Try again shortly."));
     this.saving = true;
     try {
       const snapshot = PrivateStore.copy(notes);
@@ -6377,8 +6792,8 @@ class PrivateStore {
       const key = password===null ? this.key : await PrivateStore.derive(password,salt);
       const raw = await PrivateStore.seal(snapshot,key,salt);
       await this.vault.process(this.file,current => {
-        if (!this.key) throw Error("私密空间已锁定，未写入。");
-        if (current!==this.raw) throw Error("文件已在其他地方更改，未覆盖。请保留当前修改并重新打开。");
+        if (!this.key) throw Error(t("私密空间已锁定，未写入。","The private space is locked. No changes were written."));
+        if (current!==this.raw) throw Error(t("文件已在其他地方更改，未覆盖。请保留当前修改并重新打开。","The file changed elsewhere. Nothing was overwritten. Keep a copy of your edits and reopen the file."));
         return raw;
       });
       if (this.key) Object.assign(this,{raw,key,salt,notes:snapshot});
@@ -6404,13 +6819,13 @@ class PrivacyPrompt extends Modal {
     };
     if (o.label) form.createEl("strong",{text:o.label});
     o.extra?.(form,field);
-    const old=o.current && field(o.fresh?"当前密码":"密码","password","current-password");
-    const first=o.fresh && field(o.current?"新密码":o.folderCipher?"加密密码（至少 10 位）":o.space?"空间密码（至少 10 位）":"访问密码（至少 4 位）","password","new-password");
-    const again=o.fresh && field("确认密码","password","new-password");
+    const old=o.current && field(o.fresh?t("当前密码","Current password"):t("密码","Password"),"password","current-password");
+    const first=o.fresh && field(o.current?t("新密码","New password"):o.folderCipher?t("加密密码（至少 10 位）","Encryption password (at least 10 characters)"):o.space?t("空间密码（至少 10 位）","Space password (at least 10 characters)"):t("访问密码（至少 4 位）","Access password (at least 4 characters)"),"password","new-password");
+    const again=o.fresh && field(t("确认密码","Confirm password"),"password","new-password");
     if (o.hint) form.createDiv({cls:"sj-lock-hint",text:o.hint});
     const error=form.createDiv({cls:"sj-lock-error",attr:{role:"alert"}});
     const foot=form.createDiv({cls:"sj-lock-actions"});
-    button(foot,"取消",()=>this.close(),{cls:"mod-cancel"});
+    button(foot,t("取消","Cancel"),()=>this.close(),{cls:"mod-cancel"});
     const ok=foot.createEl("button",{cls:o.danger?"mod-warning":"mod-cta",text:o.action,attr:{type:"submit"}});
     form.onsubmit=async ev=>{
       ev.preventDefault();
@@ -6418,13 +6833,13 @@ class PrivacyPrompt extends Modal {
       ok.disabled=true;
       error.empty();
       try {
-        if (first && first.value!==again.value) throw Error("两次密码不一致。");
-        if (first && (o.space || o.folderCipher) && first.value.trim().length<10) throw Error("请使用至少 10 位的独立密码。");
+        if (first && first.value!==again.value) throw Error(t("两次密码不一致。","Passwords do not match."));
+        if (first && (o.space || o.folderCipher) && first.value.trim().length<10) throw Error(t("请使用至少 10 位的独立密码。","Use a unique password of at least 10 characters."));
         await o.submit(old?.value,first?.value,()=>this.live);
         if (this.live) this.close();
       } catch(e) {
         if (this.live) {
-          error.setText(e.message || "操作失败，请重试。");
+          error.setText(e.message || t("操作失败，请重试。","Action failed. Try again."));
           if (old) {old.value="";old.focus();}
         }
       } finally {ok.disabled=false;}
@@ -6443,19 +6858,19 @@ class SpacePicker extends FuzzySuggestModal {
   constructor(guard) {
     super(guard.app);
     this.guard=guard;
-    this.setPlaceholder("查找旧版私密空间");
+    this.setPlaceholder(t("查找旧版私密空间","Find a legacy private space"));
   }
   getItems() {
     const backups=this.app.loadLocalStorage("roadmap-journal:rescue") || [];
     return [...backups,...this.app.vault.getFiles().filter(f=>f.extension==="jotelm" && !this.guard.locked(f.path))];
   }
   getItemText(file) {
-    return file instanceof TFile?file.path:"恢复本机加密副本 · "+file.name;
+    return file instanceof TFile?file.path:t("恢复本机加密副本 · ","Recover local encrypted copy · ")+file.name;
   }
   async recover(backup) {
     const vault=this.app.vault;
-    const file=await vault.create("私密空间-恢复-"+stamp()+".jotelm",backup.raw);
-    if (await vault.read(file)!==backup.raw) throw Error("恢复校验失败，本机副本已保留。");
+    const file=await vault.create(t("私密空间-恢复-","Private space - recovered -")+stamp()+".jotelm",backup.raw);
+    if (await vault.read(file)!==backup.raw) throw Error(t("恢复校验失败，本机副本已保留。","Recovery verification failed. The local copy was kept."));
     const key="roadmap-journal:rescue";
     this.app.saveLocalStorage(key,(this.app.loadLocalStorage(key)||[]).filter(b=>b.name!==backup.name));
     await openSpace(this.guard,file);
@@ -6500,21 +6915,21 @@ class PrivateSpace extends FileView {
     const center=host.createDiv({cls:"sj-space-door"});
     setIcon(center.createSpan(),"vault");
     center.createEl("h2",{text:file.basename});
-    center.createEl("p",{text:"私密空间已锁定"});
-    button(center,"解锁空间",()=>this.password(false),{cls:"mod-cta"});
+    center.createEl("p",{text:t("私密空间已锁定","Private space locked")});
+    button(center,t("解锁空间","Unlock space"),()=>this.password(false),{cls:"mod-cta"});
   }
   password(change) {
     const file=this.file, gen=this.generation;
     if (!file || this.dialog || this.sealing) return;
     checkAccess(this.app,file.path);
     const dialog=new PrivacyPrompt(this.app,{
-      title:change?"修改空间密码":"解锁私密空间",label:file.basename,current:true,fresh:change,space:true,
-      hint:change?"新密码至少 10 位。旧备份仍使用旧密码，请重新备份。":"密码只在本机验证，忘记密码无法恢复。",
-      action:change?"保存新密码":"解锁",submit:async (old,pw,alive)=>{
+      title:change?t("修改空间密码","Change space password"):t("解锁私密空间","Unlock private space"),label:file.basename,current:true,fresh:change,space:true,
+      hint:change?t("新密码至少 10 位。旧备份仍使用旧密码，请重新备份。","Use at least 10 characters and make a new backup. Old backups still use the previous password."):t("密码只在本机验证，忘记密码无法恢复。","Your password is verified locally. A lost password cannot be recovered."),
+      action:change?t("保存新密码","Save new password"):t("解锁","Unlock"),submit:async (old,pw,alive)=>{
         const store=await PrivateStore.open(this.app.vault,file,old);
         if ([...this.guard.spaces].some(view=>view!==this && view.store?.file===file)) {
           store.dispose();
-          throw Error("这个空间已在其他标签页解锁，请先锁定那个标签页。");
+          throw Error(t("这个空间已在其他标签页解锁，请先锁定那个标签页。","This space is unlocked in another tab. Lock that tab first."));
         }
         if (!alive() || gen!==this.generation || this.guard.locked(file.path) || !this.guard.plugin.live) {
           store.dispose();
@@ -6526,7 +6941,7 @@ class PrivateSpace extends FileView {
           if (!alive() || gen!==this.generation) return;
           this.writing=this.store.changePassword(pw);
           try {await this.writing;} finally {this.writing=null;}
-          new Notice("已更新私密空间密码");
+          new Notice(t("已更新私密空间密码","Private space password updated"));
         } else {
           this.store=store;
           this.notes=store.notes.map(n=>({...n}));
@@ -6551,15 +6966,15 @@ class PrivateSpace extends FileView {
     try {
       await this.writing;
       this.saved=version;
-      if (this.saved===this.version) this.status.setText("已加密保存");
+      if (this.saved===this.version) this.status.setText(t("已加密保存","Saved and encrypted"));
     } finally {this.writing=null;}
   }
   changed() {
     this.version++;
-    this.status.setText("正在加密…");
+    this.status.setText(t("正在加密…","Encrypting…"));
     clearTimeout(this.saveTimer);
     this.saveTimer=window.setTimeout(()=>this.flush().catch(e=>{
-      this.status?.setText("保存失败，请锁定以另存副本");
+      this.status?.setText(t("保存失败，请锁定以另存副本","Save failed. Lock to save a copy."));
       report(e);
     }),350);
   }
@@ -6579,16 +6994,16 @@ class PrivateSpace extends FileView {
         // Never overwrite another device's edits. Save a separate encrypted conflict copy.
         try {
           const path=this.app.vault.getRoot();
-          const copy=await store.saveCopy(notePath(path,"私密空间-冲突副本-"+stamp()+".jotelm"),this.notes);
-          new Notice("未覆盖原文件，已保存加密副本："+copy.path,10000);
+          const copy=await store.saveCopy(notePath(path,t("私密空间-冲突副本-","Private space - conflict -")+stamp()+".jotelm"),this.notes);
+          new Notice(t("未覆盖原文件，已保存加密副本：","The original was preserved. Encrypted copy saved to ")+copy.path,10000);
         } catch {
           try {
             const raw=await PrivateStore.seal(PrivateStore.copy(this.notes),store.key,store.salt);
             const key="roadmap-journal:rescue";
             this.app.saveLocalStorage(key,[...(this.app.loadLocalStorage(key)||[]),{name:stamp(),raw}]);
-            new Notice("写入失败，已在本机暂存加密副本。打开「加密私密空间」重试恢复。",12000);
+            new Notice(t("写入失败，已在本机暂存加密副本。打开「加密私密空间」重试恢复。","Write failed. An encrypted copy was saved locally. Open Legacy private spaces to recover it."),12000);
           } catch {
-            new Notice("存储空间不足，最新编辑未能保存。请检查磁盘和备份。",0);
+            new Notice(t("存储空间不足，最新编辑未能保存。请检查磁盘和备份。","Out of storage. Recent edits could not be saved. Check disk space and backups."),0);
           }
         }
       } finally {
@@ -6601,32 +7016,58 @@ class PrivateSpace extends FileView {
     })();
     return this.sealing;
   }
+  renderLanguage() {
+    if (this.sealing || !this.file) return;
+    if (!this.store) return this.lockedScreen(this.file);
+    const root = this.contentEl;
+    // Leave the open note, cursor, pending save and search filter intact.
+    const field = (selector,label,placeholder=label) => {
+      const input = root.querySelector(selector);
+      if (!input) return;
+      input.placeholder=placeholder;
+      input.setAttr("aria-label",label);
+    };
+    field('input[type="search"]',t("搜索私密笔记","Search private notes"));
+    field(".sj-space-title",t("标题","Title"),t("未命名笔记","Untitled note"));
+    field("textarea",t("正文","Body"),t("写下私密内容…","Write a private note…"));
+    for (const btn of root.querySelectorAll(".sj-space-tools button")) {
+      const names = [["新建私密笔记","New private note"],["修改空间密码","Change space password"],
+        ["删除当前笔记","Delete current note"],["立即锁定","Lock now"]];
+      const pair = names.find(n => n.includes(btn.title));
+      if (!pair) continue;
+      btn.title=t(...pair);
+      btn.setAttr("aria-label",btn.title);
+      if (btn.classList.contains("sj-space-lock")) btn.lastElementChild.setText(btn.title);
+    }
+    if (this.saved === this.version) this.status?.setText(t("已加密保存","Saved and encrypted"));
+    root.querySelector('input[type="search"]')?.oninput?.();
+  }
   editor() {
     const host=this.contentEl;
     host.empty();
     const shell=host.createDiv({cls:"sj-space-shell"});
     const nav=shell.createDiv({cls:"sj-space-nav"});
     const tools=nav.createDiv({cls:"sj-space-tools"});
-    const search=tools.createEl("input",{attr:{type:"search",placeholder:"搜索私密笔记","aria-label":"搜索私密笔记",autocomplete:"off"}});
+    const search=tools.createEl("input",{attr:{type:"search",placeholder:t("搜索私密笔记","Search private notes"),"aria-label":t("搜索私密笔记","Search private notes"),autocomplete:"off"}});
     const list=nav.createDiv({cls:"sj-space-list"});
     const edit=shell.createDiv({cls:"sj-space-editor"});
     const bar=edit.createDiv({cls:"sj-space-tools"});
-    this.status=bar.createSpan({text:"已加密保存",cls:"sj-lock-hint"});
+    this.status=bar.createSpan({text:t("已加密保存","Saved and encrypted"),cls:"sj-lock-hint"});
     const icon=(root,text,id,fn)=>button(root,text,fn,{cls:"clickable-icon",icon:id,iconOnly:true});
-    icon(bar,"修改空间密码","key-round",()=>this.password(true));
-    button(bar,"立即锁定",()=>this.seal(),{cls:"sj-space-lock",icon:"lock"});
-    const title=edit.createEl("input",{cls:"sj-space-title",attr:{placeholder:"未命名笔记","aria-label":"标题",autocomplete:"off",spellcheck:"false"}});
-    const body=edit.createEl("textarea",{attr:{placeholder:"写下私密内容…","aria-label":"正文",autocomplete:"off",spellcheck:"false"}});
+    icon(bar,t("修改空间密码","Change space password"),"key-round",()=>this.password(true));
+    button(bar,t("立即锁定","Lock now"),()=>this.seal(),{cls:"sj-space-lock",icon:"lock"});
+    const title=edit.createEl("input",{cls:"sj-space-title",attr:{placeholder:t("未命名笔记","Untitled note"),"aria-label":t("标题","Title"),autocomplete:"off",spellcheck:"false"}});
+    const body=edit.createEl("textarea",{attr:{placeholder:t("写下私密内容…","Write a private note…"),"aria-label":t("正文","Body"),autocomplete:"off",spellcheck:"false"}});
     let current;
     const draw=()=>{
       list.empty();
       const query=search.value.trim().toLowerCase();
       for(const n of this.notes) {
         if (query && !(n.title+"\n"+n.body).toLowerCase().includes(query)) continue;
-        const row=button(list,n.title || "未命名笔记",()=>choose(n),{cls:"sj-space-row"});
+        const row=button(list,n.title || t("未命名笔记","Untitled note"),()=>choose(n),{cls:"sj-space-row"});
         row.setAttr("aria-pressed",String(n===current));
       }
-      if (!list.childElementCount) list.createDiv({cls:"sj-lock-hint",text:query?"没有匹配笔记":"点击 ＋ 新建笔记"});
+      if (!list.childElementCount) list.createDiv({cls:"sj-lock-hint",text:query?t("没有匹配笔记","No matching notes"):t("点击 ＋ 新建笔记","Click + to create a note")});
     };
     const choose=n=>{
       current=n;
@@ -6636,10 +7077,10 @@ class PrivateSpace extends FileView {
       del.disabled=!n;
       draw();
     };
-    const del=icon(bar,"删除当前笔记","trash-2",()=>{
+    const del=icon(bar,t("删除当前笔记","Delete current note"),"trash-2",()=>{
       if (!current || this.dialog) return;
-      const dialog=this.dialog=new PrivacyPrompt(this.app,{title:"删除这篇私密笔记？",label:current.title || "未命名笔记",
-        hint:"删除后无法从 Obsidian 回收站恢复。",danger:true,action:"确认删除",submit:async ()=>{
+      const dialog=this.dialog=new PrivacyPrompt(this.app,{title:t("删除这篇私密笔记？","Delete this private note?"),label:current.title || t("未命名笔记","Untitled note"),
+        hint:t("删除后无法从 Obsidian 回收站恢复。","This note cannot be recovered from Obsidian’s trash."),danger:true,action:t("确认删除","Delete note"),submit:async ()=>{
           await this.flush();
           if (!this.store || !this.dialog) return;
           const kept=this.notes.filter(n=>n!==current);
@@ -6652,7 +7093,7 @@ class PrivateSpace extends FileView {
       dialog.done=()=>{this.dialog=null;};
       dialog.open();
     });
-    icon(tools,"新建私密笔记","plus",()=>{
+    icon(tools,t("新建私密笔记","New private note"),"plus",()=>{
       search.value="";
       this.notes.unshift({id:stamp(),title:"",body:"",updated:Date.now()});
       choose(this.notes[0]);
@@ -6711,7 +7152,7 @@ class FolderCipher {
       raw=new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:PrivateStore.decode(h.iv,12),
         additionalData:jefText(JEF_MAGIC+"key:"+h.id)},key,PrivateStore.decode(h.wrapped,48)));
       return {id:h.id,key:await jefKey(raw),header:nextPassword?await this.wrap(nextPassword,raw,h.id):header};
-    } catch {throw Error("密码不正确，或文件夹密钥文件损坏。");}
+    } catch {throw Error(t("密码不正确，或文件夹密钥文件损坏。","Incorrect password or damaged folder key file."));}
     finally {raw?.fill(0);}
   }
   static async create(password) {
@@ -6725,7 +7166,7 @@ class FolderCipher {
     const iv=jefRandom(12), prefix=JEF_MAGIC+session.id+":";
     const result=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:jefText(prefix)},session.key,bytes);
     const output=jefText(prefix+PrivateStore.encode(iv)+":"+PrivateStore.encode(new Uint8Array(result)));
-    if (!jefEqual(await this.open(session,output),bytes)) throw Error("加密回读校验失败，原文件未替换。");
+    if (!jefEqual(await this.open(session,output),bytes)) throw Error(t("加密回读校验失败，原文件未替换。","Encryption verification failed. The original file was preserved."));
     return output;
   }
   static async open(session,bytes) {
@@ -6736,7 +7177,7 @@ class FolderCipher {
       if (parts.length!==2) throw Error();
       return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:PrivateStore.decode(parts[0],12),
         additionalData:jefText(prefix)},session.key,PrivateStore.decode(parts[1])));
-    } catch {throw Error("密文受损或属于其他文件夹，已停止。请检查备份。");}
+    } catch {throw Error(t("密文受损或属于其他文件夹，已停止。请检查备份。","Encrypted data is damaged or belongs to another folder. Operation stopped. Check your backup."));}
   }
 }
 
@@ -6759,7 +7200,7 @@ class FolderEncryption {
     if (pending) this.alerted.add(root);
     else this.alerted.delete(root);
     try {this.app.saveLocalStorage("roadmap-journal:pending-encryption",[...this.alerted]);}
-    catch {new Notice("未能保存转换状态，请确认磁盘空间并核对加密文件夹。");}
+    catch {new Notice(t("未能保存转换状态，请确认磁盘空间并核对加密文件夹。","Could not save the conversion state. Check disk space and review the encrypted folder."));}
   }
   pathFor(path) {
     if (!this.roots.size || typeof path!=="string" || !path) return "";
@@ -6789,11 +7230,11 @@ class FolderEncryption {
   raw(path) {return this.vault.adapter.readBinary(path).then(b=>new Uint8Array(b));}
   async checked(file,data) {
     if (this.vault.getAbstractFileByPath(file.path)!==file || !jefEqual(await this.raw(file.path),data))
-      throw Error("校验失败或文件已在其他地方改动："+file.path);
+      throw Error(t("校验失败或文件已在其他地方改动：","Verification failed or the file changed elsewhere. Check ")+file.path);
   }
   run(fn) {
     const result=this.queue.then(()=>{
-      if (!this.live) throw Error("插件已关闭，操作已取消。");
+      if (!this.live) throw Error(t("插件已关闭，操作已取消。","Plugin disabled. Operation canceled."));
       return fn();
     });
     this.queue=result.catch(()=>{});
@@ -6801,21 +7242,21 @@ class FolderEncryption {
   }
   async header(root) {
     const file=this.vault.getAbstractFileByPath(root+"/"+JEF_HEADER);
-    if (!(file instanceof TFile)) throw Error("缺少 "+JEF_HEADER+"，请从备份还原，或核对同目录内的 "+JEF_PREVIOUS+"。");
+    if (!(file instanceof TFile)) throw Error(t("缺少 ","Missing ")+JEF_HEADER+t("，请从备份还原，或核对同目录内的 ",". Restore it from a backup or check the file in the same folder named ")+JEF_PREVIOUS+t("。","."));
     return {file,text:jefString(await this.raw(file.path))};
   }
   require(root) {
     const session=this.sessions.get(root);
-    if (!session || this.busy===root) throw Error("请先解锁文件夹，或等待当前操作完成。");
+    if (!session || this.busy===root) throw Error(t("请先解锁文件夹，或等待当前操作完成。","Unlock the folder first or wait for the current operation to finish."));
     return session;
   }
   // Each conversion can be resumed. Only a verified ciphertext is ever staged.
   async replace(file,expected,output,encrypted,options) {
     const path=file.path, temp=path+JEF_PART;
-    if (await this.vault.adapter.exists(temp)) throw Error("发现未完成的转换，请重新解锁以核对："+path);
+    if (await this.vault.adapter.exists(temp)) throw Error(t("发现未完成的转换，请重新解锁以核对：","An unfinished conversion was found. Unlock again to check ")+path);
     const part=await this.original.createBinary(temp,encrypted.slice().buffer);
     await this.checked(part,encrypted);
-    if (!this.live || file.path!==path) throw Error("操作中断，密文副本已保留。");
+    if (!this.live || file.path!==path) throw Error(t("操作中断，密文副本已保留。","Operation interrupted. The encrypted copy was kept."));
     await this.checked(file,expected);
     // For text the callback checks again inside Obsidian's write transaction.
     let transactional=jefEncrypted(expected) && jefEncrypted(output);
@@ -6826,7 +7267,7 @@ class FolderEncryption {
     }
     if (transactional && this.original.process) {
       await this.original.process(file,current=>{
-        if (current!==jefString(expected)) throw Error("文件已变化，请重新打开。");
+        if (current!==jefString(expected)) throw Error(t("文件已变化，请重新打开。","File changed. Reopen it to continue."));
         return jefString(output);
       },options);
     } else {
@@ -6836,7 +7277,7 @@ class FolderEncryption {
     await this.removePart(part,encrypted);
   }
   async removePart(part,expected) {
-    if (!part.path.endsWith(JEF_PART) || !jefEncrypted(expected)) throw Error("暂存文件异常，已保留。");
+    if (!part.path.endsWith(JEF_PART) || !jefEncrypted(expected)) throw Error(t("暂存文件异常，已保留。","Unexpected temporary file. It was kept for recovery."));
     await this.checked(part,expected);
     await this.original.delete(part,true);
   }
@@ -6847,11 +7288,11 @@ class FolderEncryption {
       let plain;
       try { plain=await FolderCipher.open(session,pending); }
       catch {
-        throw Error("无法验证暂存文件 "+part.path+"。请先备份整个目录，确认原件完整后将暂存文件移到库外保留，再重试。");
+        throw Error(t("无法验证暂存文件 ","Could not verify the temporary file ")+part.path+t("。请先备份整个目录，确认原件完整后将暂存文件移到库外保留，再重试。",". Back up the whole folder, verify the original, then move the temporary file outside the vault for safekeeping and try again."));
       }
       const file=this.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) {
-        if (file || await this.vault.adapter.exists(path)) throw Error("恢复路径冲突："+path);
+        if (file || await this.vault.adapter.exists(path)) throw Error(t("恢复路径冲突：","Recovery path already in use at ")+path);
         const restored=await this.original.createBinary(path,pending.slice().buffer);
         await this.checked(restored,pending);
       } else {
@@ -6869,13 +7310,13 @@ class FolderEncryption {
             await this.original.modifyBinary(file,pending.slice().buffer);
             await this.checked(file,pending);
             await this.removePart(part,pending);
-            new Notice("已从暂存密文恢复，受损版本保留在 "+bad.path,10000);
+            new Notice(t("已从暂存密文恢复，受损版本保留在 ","Recovered from the encrypted temporary file. The damaged version was kept at ")+bad.path,10000);
             continue;
           }
           const conflict=path+".recovered-"+stamp()+"."+file.extension;
           const copy=await this.original.createBinary(conflict,pending.slice().buffer);
           await this.checked(copy,pending);
-          new Notice("保留了不同版本的加密副本："+conflict,10000);
+          new Notice(t("保留了不同版本的加密副本：","A different encrypted copy was kept at ")+conflict,10000);
         }
       }
       await this.removePart(part,pending);
@@ -6897,24 +7338,24 @@ class FolderEncryption {
   }
   async configure(folder,mode,password,nextPassword="",alive=()=>true,progress=()=>{}) {
     const root=folder.path;
-    if (this.transition || !root || folder.isRoot()) throw Error("请等待文件夹操作完成，或选择具体文件夹。");
+    if (this.transition || !root || folder.isRoot()) throw Error(t("请等待文件夹操作完成，或选择具体文件夹。","Wait for the current operation to finish or select a specific folder."));
     this.transition=true;
     const epoch=this.guard.epoch;
     const check=()=>{
       if (!this.live || !alive() || this.guard.epoch!==epoch ||
-          folder.path!==root || this.vault.getAbstractFileByPath(root)!==folder) throw Error("操作已中止。已处理的文件会在下次解锁时核对。");
+          folder.path!==root || this.vault.getAbstractFileByPath(root)!==folder) throw Error(t("操作已中止。已处理的文件会在下次解锁时核对。","Operation stopped. Processed files will be checked the next time you unlock the folder."));
     };
     try {
-      if (!["encrypt","unlock","change","decrypt"].includes(mode)) throw Error("无效的文件夹操作。");
-      if ((mode==="encrypt" || mode==="change") && (nextPassword||"").trim().length<10) throw Error("加密密码至少 10 位。");
+      if (!["encrypt","unlock","change","decrypt"].includes(mode)) throw Error(t("无效的文件夹操作。","Invalid folder operation."));
+      if ((mode==="encrypt" || mode==="change") && (nextPassword||"").trim().length<10) throw Error(t("加密密码至少 10 位。","Use at least 10 characters for the encryption password."));
       if (mode==="encrypt") {
         if (this.related(root) || [...this.guard.rules.keys()].some(p=>insideFolder(root,p)||insideFolder(p,root)))
-          throw Error("存在重叠保护，请先解除已有保护。");
+          throw Error(t("存在重叠保护，请先解除已有保护。","Folder protection overlaps. Remove existing protection first."));
         if (this.vault.getFiles().some(f=>insideFolder(f.path,root) && jefInternal(f.path)))
-          throw Error("文件夹中有保留名称或旧密钥，请检查后再试。");
-      } else if (!this.roots.has(root)) throw Error("加密文件夹已变化。");
+          throw Error(t("文件夹中有保留名称或旧密钥，请检查后再试。","The folder contains a reserved name or an old key. Check it and try again."));
+      } else if (!this.roots.has(root)) throw Error(t("加密文件夹已变化。","The encrypted folder changed."));
       const priorPath=root+"/"+JEF_PREVIOUS;
-      if (await this.vault.adapter.exists(priorPath)) throw Error("有未完成的改密，请先备份目录并核对 "+JEF_HEADER+" 和 "+JEF_PREVIOUS+"。请将旧密钥备份移出目录后重试。");
+      if (await this.vault.adapter.exists(priorPath)) throw Error(t("有未完成的改密，请先备份目录并核对 ","Password change incomplete. Back up the folder and check ")+JEF_HEADER+t(" 和 "," and ")+JEF_PREVIOUS+t("。请将旧密钥备份移出目录后重试。",". Move the previous key backup out of the folder and try again."));
       const existing=mode==="encrypt"?null:await this.header(root);
       const session=existing?await FolderCipher.unlock(existing.text,password,mode==="change"?nextPassword:null)
         :await FolderCipher.create(nextPassword);
@@ -6927,7 +7368,7 @@ class FolderEncryption {
           try {
             check();
             await this.original.process(existing.file,current=>{
-              if (current!==existing.text) throw Error("密钥已变化，请重试。");
+              if (current!==existing.text) throw Error(t("密钥已变化，请重试。","The key changed. Try again."));
               return session.header;
             });
             await this.checked(existing.file,jefText(session.header));
@@ -6945,7 +7386,7 @@ class FolderEncryption {
               await this.checked(backup,jefText(existing.text));
               await this.original.delete(backup,true);
             } catch {
-              throw Error("改密未完成，已保留 "+JEF_PREVIOUS+" 作为旧密钥备份。请备份整个目录后核对。");
+              throw Error(t("改密未完成，已保留 ","Password change incomplete. The previous key was kept in ")+JEF_PREVIOUS+t(" 作为旧密钥备份。请备份整个目录后核对。",". Back up the entire folder before checking it."));
             }
             throw err;
           }
@@ -6964,13 +7405,13 @@ class FolderEncryption {
           if (!existing) {
             for (const f of this.files(root)) {
               check();
-              if (jefEncrypted(await this.raw(f.path))) throw Error("发现已有密文，请先还原原密钥文件："+f.path);
+              if (jefEncrypted(await this.raw(f.path))) throw Error(t("发现已有密文，请先还原原密钥文件：","Existing encrypted data found. Restore the original key file before continuing with ")+f.path);
             }
             check();
             await this.original.create(root+"/"+JEF_HEADER,session.header);
             this.roots.add(root);
           }
-          if ((await this.header(root)).text!==session.header) throw Error("密钥文件校验失败，未继续转换。");
+          if ((await this.header(root)).text!==session.header) throw Error(t("密钥文件校验失败，未继续转换。","Key file verification failed. Conversion stopped."));
           this.drop(root);
           this.guard.refresh(root);
           await this.resume(root,session);
@@ -6984,7 +7425,7 @@ class FolderEncryption {
           let i=0;
           for (const file of files) {
             check();
-            if (!insideFolder(file.path,root)) throw Error("文件位置已变化，请重试。");
+            if (!insideFolder(file.path,root)) throw Error(t("文件位置已变化，请重试。","The file moved. Try again."));
             progress(++i,files.length);
             const current=await this.raw(file.path);
             const encrypted=jefEncrypted(current);
@@ -7002,11 +7443,11 @@ class FolderEncryption {
           }
           check();
           const list=this.files(root),processed=new Set(files);
-          if (list.length!==files.length || list.some(f=>!processed.has(f))) throw Error("文件列表已变化，请再次解锁核对。");
+          if (list.length!==files.length || list.some(f=>!processed.has(f))) throw Error(t("文件列表已变化，请再次解锁核对。","The file list changed. Unlock again to review it."));
           if (mode==="decrypt") {
             const {file,text}=await this.header(root);
-            if (text!==session.header) throw Error("密钥文件已变化，已停止。");
-            for (const f of list) if (jefEncrypted(await this.raw(f.path))) throw Error("仍有密文，已保留密钥。");
+            if (text!==session.header) throw Error(t("密钥文件已变化，已停止。","The key file changed. Operation stopped."));
+            for (const f of list) if (jefEncrypted(await this.raw(f.path))) throw Error(t("仍有密文，已保留密钥。","Encrypted files remain. The key was kept."));
             check();
             await this.original.delete(file,true);
             this.roots.delete(root);
@@ -7018,7 +7459,7 @@ class FolderEncryption {
         } finally {
           this.busy="";
           if (this.alerted.has(root) && this.roots.has(root))
-            new Notice("转换未完成，目录可能含明文。请保留所有文件，重新解锁核对或重试解除加密。",12000);
+            new Notice(t("转换未完成，目录可能含明文。请保留所有文件，重新解锁核对或重试解除加密。","Conversion incomplete. The folder may contain unencrypted files. Keep all files and unlock again to check them, or retry decryption."),12000);
           if (!this.sessions.has(root)) this.drop(root);
           if (this.live) this.repaint(root);
         }
@@ -7048,7 +7489,7 @@ class FolderEncryption {
     for (const p of roots) {
       try {await this.prepareTabs(p,true);}
       catch {
-        new Notice("笔记保存失败，文件夹仍处于解锁状态。请先保存编辑再锁定："+p,0);
+        new Notice(t("笔记保存失败，文件夹仍处于解锁状态。请先保存编辑再锁定：","A note could not be saved. The folder is still unlocked. Save your edits before locking ")+p,0);
         continue;
       }
       await this.run(()=>{
@@ -7059,31 +7500,31 @@ class FolderEncryption {
   }
   async plaintext(file,binary) {
     const root=this.pathFor(file.path), session=this.sessions.get(root);
-    if (!session || this.busy===root) throw Error("文件夹已锁定或正在转换，请先解锁。");
+    if (!session || this.busy===root) throw Error(t("文件夹已锁定或正在转换，请先解锁。","The folder is locked or being converted. Unlock it first."));
     const bytes=await FolderCipher.open(session,await this.raw(file.path));
-    if (this.sessions.get(root)!==session) throw Error("文件夹已重新锁定。");
+    if (this.sessions.get(root)!==session) throw Error(t("文件夹已重新锁定。","The folder was locked again."));
     return binary?bytes.buffer:jefString(bytes);
   }
   async write(method,file,value,options) {
     const creating=method.startsWith("create"),path=creating?file:file.path,root=this.pathFor(path);
     const session=this.require(root);
     const binary=method.endsWith("Binary");
-    if (jefInternal(path)) throw Error("请勿修改加密文件夹的密钥或恢复文件。");
+    if (jefInternal(path)) throw Error(t("请勿修改加密文件夹的密钥或恢复文件。","Do not modify encrypted folder keys or recovery files."));
     return this.run(async ()=>{
-      if (this.require(root)!==session || (!creating && path!==file.path)) throw Error("文件夹状态已变化。");
+      if (this.require(root)!==session || (!creating && path!==file.path)) throw Error(t("文件夹状态已变化。","The folder state changed."));
       const current=creating?null:await this.raw(path);
       const before=creating?null:await FolderCipher.open(session,current);
       if (method==="process") value=value(jefString(before));
-      if (!binary && typeof value!=="string") throw Error("笔记写入内容无效。");
+      if (!binary && typeof value!=="string") throw Error(t("笔记写入内容无效。","Invalid note content."));
       let bytes=binary?new Uint8Array(value):jefText(value);
       if (method.startsWith("append")) {
         const joined=new Uint8Array(before.length+bytes.length);
         joined.set(before);joined.set(bytes,before.length);bytes=joined;
       }
-      if (jefEncrypted(bytes)) throw Error("不能把密文再次保存为正文。");
+      if (jefEncrypted(bytes)) throw Error(t("不能把密文再次保存为正文。","Encrypted data cannot be saved as note text."));
       if (before && jefEqual(before,bytes)) return method==="process"?value:undefined;
       const output=await FolderCipher.seal(session,bytes);
-      if (this.require(root)!==session || !this.live || (!creating && file.path!==path)) throw Error("文件夹已锁定或文件已移动。");
+      if (this.require(root)!==session || !this.live || (!creating && file.path!==path)) throw Error(t("文件夹已锁定或文件已移动。","The folder was locked or the file moved."));
       if (creating) {
         file=await this.original.createBinary(path,output.slice().buffer,options);
         await this.checked(file,output);
@@ -7095,12 +7536,12 @@ class FolderEncryption {
   }
   async transfer(method,file,dest,options) {
     const source=file.path,from=this.pathFor(source),to=this.pathFor(dest);
-    if (jefInternal(source) || jefInternal(dest)) throw Error("密钥或恢复文件不能单独移动。");
+    if (jefInternal(source) || jefInternal(dest)) throw Error(t("密钥或恢复文件不能单独移动。","Key and recovery files cannot be moved separately."));
     if (from) this.require(from);
     if (to) this.require(to);
-    if (from && from!==to) throw Error("请先永久解除文件夹加密，再移出文件。");
+    if (from && from!==to) throw Error(t("请先永久解除文件夹加密，再移出文件。","Remove folder encryption permanently before moving files out."));
     if (file instanceof TFolder) {
-      if (from!==to || this.related(source) && !from) throw Error("请在原位置解密后再移动整个受保护目录。");
+      if (from!==to || this.related(source) && !from) throw Error(t("请在原位置解密后再移动整个受保护目录。","Decrypt the folder in place before moving the entire protected folder."));
       return this.original[method](file,dest,options);
     }
     if (method==="copy") {
@@ -7110,9 +7551,9 @@ class FolderEncryption {
     if (from===to) return this.original.rename(file,dest);
     const session=this.require(to);
     return this.run(async ()=>{
-      if (file.path!==source || this.require(to)!==session) throw Error("文件位置已变化。");
+      if (file.path!==source || this.require(to)!==session) throw Error(t("文件位置已变化。","The file moved."));
       const current=await this.raw(source);
-      if (jefEncrypted(current)) throw Error("不能移入其他文件夹的密文。");
+      if (jefEncrypted(current)) throw Error(t("不能移入其他文件夹的密文。","Cannot move encrypted data from another folder here."));
       const encrypted=await FolderCipher.seal(session,current);
       await this.checked(file,current);
       await this.original.rename(file,dest);
@@ -7163,7 +7604,7 @@ class FolderEncryption {
       const root=this.pathFor(file.path);
       if ((root && (!this.sessions.has(root) || jefInternal(file.path))) ||
         (file instanceof TFolder && [...this.roots].some(r=>insideFolder(r,file.path))))
-        return Promise.reject(Error("请先解除文件夹加密，不能直接删除密钥或整个加密目录。"));
+        return Promise.reject(Error(t("请先解除文件夹加密，不能直接删除密钥或整个加密目录。","Remove encryption before deleting a key or an entire encrypted folder.")));
       return this.original[m](file,...rest);
     });
     this.wrap("getResourcePath",(file,...rest)=>{
@@ -7179,7 +7620,7 @@ class FolderEncryption {
       this.scan();
       guard.sync();
       if ([...this.roots].some(root=>this.alerted.has(root)))
-        new Notice("部分加密文件夹需要核对，可能含有明文。请解锁带提醒的文件夹。",10000);
+        new Notice(t("部分加密文件夹需要核对，可能含有明文。请解锁带提醒的文件夹。","Some encrypted folders may contain unencrypted files. Unlock the flagged folders to review them."),10000);
     });
   }
   changed(type,file,old) {
@@ -7229,7 +7670,7 @@ class FolderEncryption {
         if (!this.alerted.has(root)) {
           this.warn(root);
           this.guard.sync();
-          new Notice("加密目录中发现外部写入的明文，请解锁核对并加密："+root,12000);
+          new Notice(t("加密目录中发现外部写入的明文，请解锁核对并加密：","An external app wrote unencrypted files. Unlock to check and encrypt the folder at ")+root,12000);
         }
         return;
       }
