@@ -1,9 +1,9 @@
 {
   "id": "roadmap-journal",
   "name": "JotElm",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "minAppVersion": "1.8.7",
-  "description": "Browse notes, review project and note heatmaps, track habits, and protect folders with a password or encryption. Available in English and Simplified Chinese.",
+  "description": "Browse notes, resume projects, track habits with a sticker calendar, and protect folders with a password or encryption.",
   "author": "ShaneYa0",
   "isDesktopOnly": true
 }
