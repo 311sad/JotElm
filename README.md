@@ -1,109 +1,123 @@
 # JotElm
 
-Find notes by date, see what’s next on a project, and track habits with a sticker calendar. JotElm runs inside Obsidian and works with your existing folders.
+[简体中文](./README.zh-CN.md) · [Download](https://github.com/ShaneYa0/JotElm/releases/latest) · [Install](#install) · [Check-ins](#check-ins) · [Projects](#projects) · [Notes](#notes) · [Folder protection](#folder-protection)
 
-[Download](https://github.com/ShaneYa0/JotElm/releases/latest) · [Install](#install) · [Sticker calendar](#check-in-with-stickers) · [Folder protection](#folder-protection) · [简体中文](./README.zh-CN.md)
+**Track habits, resume projects, and find notes by date in Obsidian.** JotElm works with your existing folders and Markdown files. It runs offline without an account.
 
-**Obsidian desktop 1.8.7+** · English and Simplified Chinese · Works offline · [MIT license](./LICENSE)
+Obsidian desktop 1.8.7+ · English and Simplified Chinese · [MIT](./LICENSE)
 
-![The Notes report shows a year of activity, monthly note counts, and word counts by folder using sample data.](./images/notes-en.png)
+![Sample sticker calendar for February. A gray book on the 23rd shows reading is still planned. The colored kettlebell and guitar show completed habits.](./images/habits-en.png)
+
+*The green dot on February 16 means the kettlebell has a journal entry. Double-click a sticker in JotElm to read or add one.*
 
 ## Install
 
-1. Download `main.js`, `manifest.json`, and `styles.css` from the same [GitHub release](https://github.com/ShaneYa0/JotElm/releases/latest).
-2. In your vault, create `.obsidian/plugins/roadmap-journal/` and put all three files directly inside it. The folder name must match the plugin ID, `roadmap-journal`.
-3. Restart Obsidian and enable **JotElm** under **Settings → Community plugins**.
-4. Open **JotElm reports** in the left sidebar, or run **Open JotElm reports** from the command palette.
+1. Download [main.js](https://github.com/ShaneYa0/JotElm/releases/latest/download/main.js), [manifest.json](https://github.com/ShaneYa0/JotElm/releases/latest/download/manifest.json), and [styles.css](https://github.com/ShaneYa0/JotElm/releases/latest/download/styles.css) from the [latest release](https://github.com/ShaneYa0/JotElm/releases/latest).
+2. Create `.obsidian/plugins/roadmap-journal/` inside your vault and put all three files directly inside it. The folder name matches JotElm’s plugin ID.
+3. Restart Obsidian. Enable **JotElm** under **Settings → Community plugins**.
+4. Click **JotElm reports** in the left sidebar or run **Open JotElm reports** from the command palette. Choose **Check-ins**, **Projects**, or **Notes**.
 
-JotElm follows Obsidian’s language by default. To switch manually, open **Settings → JotElm → Language** and choose **English** or **简体中文**.
+**Updating?** Back up and keep `data.json`. Replace only the three release files, then reload the plugin. See [Data and backups](#data-and-backups) before moving to another device.
 
-**When updating, keep `data.json`.** It holds your goals, schedules, and check-in history. Replace only the three release files.
+JotElm follows Obsidian’s language. To switch, open **Settings → JotElm → Language**.
 
-## Find a note
+## Check-ins
 
-Remember *when* you wrote it? Open **JotElm reports → Notes** and click a green square on the heatmap. Select a note from that day to open it.
+Open **Check-ins → Manage goals → New goal**. For two training days followed by a rest day, choose **Cycle** and set **Active** to **2** and **Rest** to **1**. The pattern continues across weeks. Choose **Weekly** for fixed weekdays.
 
-Remember *where* you saved it? Click a folder in the file explorer. The middle pane lets you search titles, text, and tags while keeping the current note open. Switch between **Cards** and **Compact** to see previews or fit more titles on screen.
+| On the calendar | What happens |
+| --- | --- |
+| Click a sticker | The sticker turns from gray to color. Click again to undo the check-in without losing your entry. |
+| Double-click a sticker | Add text, photos, or note links, even on a gray sticker. Saving leaves the check-in unchanged. |
+| Click a date | Review that day’s checklist, catch up on a past day, or choose **Write to daily note**. |
+| Drag to another date | Move just that occurrence and its entry. The rest of the schedule stays in place. |
+| Right-click a sticker | Choose **Move to date…** to cross months or **Delete this occurrence** to skip one day. |
 
-To change the buttons above the editor, run **Customize formatting toolbar and More menu**. You can reorder buttons, pin Obsidian commands, or hide the toolbar in **Settings → JotElm**.
+**Logged yesterday’s workout today?** Drag today’s colored sticker onto yesterday’s gray one for the same goal. Today returns to gray. After a move or deletion, you have **9 seconds** to click **Undo** in the notification.
 
-**Word distribution** groups notes by top-level folder. Choose **Parent folder** to see subfolders separately, or **By type** to use the `type` property. Counts reflect the current text of each note, grouped by its creation date. Later edits can change the totals for earlier months.
+<details>
+<summary>Journal entries, custom stickers, and the collection</summary>
 
-## Resume a project
+- **Sticker journal** lets you search entries by date, goal, or text. Filter by goal to read one habit’s history.
+- **Review → Habit activity** shows the last 52 weeks or a calendar year. Click a scheduled day to open its entry. Rest days do not break a streak or count as misses.
+- **Review → Sticker collection** unlocks a new finish at **1, 7, 30, 100, and 365** total check-ins per goal. Past check-ins count. Pick a favorite or automatically use the latest finish.
+- In the goal editor, choose **Change** to explore Classic, Porcelain, and Postage stickers, or **Upload** a PNG, JPEG, or WebP image up to 8 MB and 16 megapixels. JotElm saves a 96 × 96 copy.
 
-Open **JotElm reports → Projects**. Search by project, folder or next step, or filter by status. Select a project to see its next step, timeline and related material.
+A completed check-in cannot move into the future or replace another completion. JotElm blocks a move if both dates have entries. Deleting an occurrence also deletes its entry after confirmation. Linked notes and image files stay in the vault.
 
-Open **Projects** and click **+** to create a project in a folder you choose. To include an existing note, add `type: project` to its properties. The other fields are optional.
+</details>
+
+## Projects
+
+In **Projects**, click **+** to start a project or set `type: project` on an existing note. Here’s how `City Photobook.md` could begin.
 
 ```yaml
 ---
 type: project
-created: 2026-12-01
 status: in progress
-next: Select 12 photos for the first draft
+next: Choose 12 photos for the first layout
 ---
 ```
 
-- **Resume project** opens the last Markdown note you visited from this workspace at its saved line. If that note is unavailable, it opens the latest progress entry or the project page.
-- **Log progress** appends a timestamped entry under `## Progress and decisions` or `## 进展与决定`. Click an entry to jump to it. Use the pencil to edit the next step and the status menu to pause or finish a project.
-- **Related material** collects notes and questions that link to or from the project, their open tasks, and attachments referenced by the project or notes that link back to it. Add `[[Project name]]` to a note anywhere in the vault to connect it. Locked files stay hidden.
+![City Photobook in the project workspace, with a next step, progress timeline, and related material.](./images/projects-en.png)
 
-## Check in with stickers
+- Add `[[City Photobook]]` to `Shot list.md`. The note appears under **Related material** alongside linked questions, open tasks, and attachments.
+- Choose **Log progress** to append a dated entry under `## Progress and decisions` in the project note. Use the pencil to set your next step.
+- **Resume project** returns to your saved line in the last note you opened from the workspace. If this device has no saved position, JotElm opens the latest update or the project note.
 
-Open **Check-ins → Manage goals → New goal**. Pick a sticker and choose **Weekly** for fixed weekdays or **Cycle** for a repeating pattern. For two training days followed by one rest day, set **Active** to 2 and **Rest** to 1. The cycle carries over into the next week. Rest days don’t count as missed check-ins.
+Use the search box to find a project by name, folder, or next step. Click its status to pause it or mark it complete.
 
-In the goal editor, choose **Change** to try Classic, Porcelain, or Postage stickers. **Upload** accepts PNG, JPEG, and WebP images up to 8 MB and 16 megapixels. JotElm saves a 96 × 96 copy with the goal.
+## Notes
 
-| Action | How it works |
+**Remember the date?** Click a green square on the **Notes** heatmap, then a title to open the original note.
+
+**Remember the folder?** Click it in the file explorer. Search titles, text, or tags in the middle pane without leaving your note. Choose **Cards** for previews or **Compact** for more titles.
+
+![Sample note report with a creation heatmap, monthly growth, and word counts by folder.](./images/notes-en.png)
+
+<details>
+<summary>How the report counts notes and words</summary>
+
+JotElm counts Markdown notes outside attachment folders. It checks the `created` or `date` property first, then the filename for daily notes, then the file’s creation time. Word counts use the current text, so edits update the total for the original creation date.
+
+**Word distribution** groups notes by top-level folder. Choose **Parent folder** to separate subfolders, or **By type** to use the `type` property and fall back to the top-level folder. Groups follow folder moves and renames.
+
+</details>
+
+For editing shortcuts, run **Customize formatting toolbar and More menu**. Reorder buttons, pin Obsidian commands, or hide the toolbar in **Settings → JotElm**.
+
+## Data and backups
+
+JotElm sends no telemetry. Include the hidden `.obsidian` folder in vault backups.
+
+| What you save | Where it lives |
 | --- | --- |
-| Check in or undo a check-in | Click a sticker to toggle between gray (planned) and color (completed). |
-| Review one day | Click the date number on the calendar. You can check off goals, open sticker entries, or write a summary to that day’s note. |
-| Record a workout or a new word | Double-click a sticker, add text, images, or links to notes, then select **Save**. This works on gray stickers too. |
-| Find a past entry | Open **Check-ins → Sticker journal**. Filter by goal or search by date, goal name, or text. |
-| Reschedule one occurrence | Drag it to another day or right-click and choose **Move to date…** to change months. The repeating schedule stays in place. |
-| Move a check-in from today to yesterday | Drag today’s colored sticker onto yesterday’s gray sticker for the same goal. Yesterday lights up and today returns to gray. |
-| Skip a day | Right-click a sticker and choose **Delete this occurrence** to remove that day’s plan and check-in. |
+| Project steps and progress | The project’s Markdown file. |
+| Daily summaries | `Journal/YYYY-MM-DD.md` or `日记/YYYY-MM-DD.md` when you choose **Write to daily note**. Writing again updates that day’s summary. |
+| Goals, schedules, check-ins, and sticker entries | `.obsidian/plugins/roadmap-journal/data.json`. Entry text, linked file paths, and custom sticker thumbnails are stored **unencrypted**. |
+| Photos added to entries | New images go to the vault’s attachment location. Existing notes and images are linked in place. |
+| Language, toolbar layout, and resume positions | Obsidian’s local storage for this vault on this device. Positions include file paths and line numbers. |
 
-To reverse a move or deletion, click **Undo** in the notification within **9 seconds**. Completed check-ins cannot move into the future or overwrite another completion.
-
-A dot marks a sticker with an entry. Toggling a check-in keeps its entry. Moving the sticker takes its entry along, and JotElm blocks the move if both dates have entries. Deleting an occurrence removes its entry after confirmation. Linked notes and images stay in the vault.
-
-### Review a habit
-
-In **Check-ins → Review**, choose a goal and a year or browse the last 52 weeks. In **Habit activity**, green squares mark check-ins and dots mark journal entries. Select a scheduled day or a dot to read or edit the entry without changing the check-in. Rest days leave the streak and completion rate unchanged. **Detailed stats** opens the trend charts and custom date ranges.
-
-Each goal unlocks **Classic, Gloss, Silver, Gold, and Anniversary** finishes at **1, 7, 30, 100, and 365** total check-ins. Past check-ins count, and a break won’t take away a finish. Select a sticker in **Sticker collection** to choose a finish for that goal or automatically use the latest one.
-
-## Where your data lives
-
-JotElm works without an account or network connection and sends no telemetry. Reports read Markdown files and their properties in your vault.
-
-| Data | Location |
-| --- | --- |
-| Daily summaries | `Journal/YYYY-MM-DD.md` or `日记/YYYY-MM-DD.md`. Writing a summary again updates the check-in section for that date. |
-| Optional templates | `Templates/Journal template.md` and `Templates/Project template.md`. Chinese templates are also supported. |
-| Goals and check-ins | `.obsidian/plugins/roadmap-journal/data.json`. A summary goes into a daily note only when you choose to write it there. |
-| Sticker entries | Entry text, file paths, and custom sticker thumbnails are stored unencrypted in the same `data.json`. When you save an entry, new photos go to the vault’s attachment location. Existing vault images and notes are linked in place. |
-| Language, toolbar preferences and project positions | Obsidian’s local storage for this vault on this device. Resume positions contain file paths and line numbers. |
+Optional templates go in `Templates/Journal template.md` and `Templates/Project template.md`. JotElm also recognizes `模板/日记模板.md` and `模板/项目模板.md`.
 
 ## Folder protection
 
-Right-click a folder to choose one of two options. Encryption is opt-in.
+Right-click a folder to choose a protection mode.
 
-- **Set access password** helps prevent casual viewing on this device. The files remain readable in other apps, Obsidian search, and other plugins.
-- **Encrypt folder** is experimental. It encrypts files and attachments that Obsidian recognizes in the folder and its subfolders. File names and folder structure remain visible.
+- **Set access password** deters casual browsing on this device. Files remain readable through other apps, Obsidian search, and other plugins.
+- **Encrypt folder** is experimental. It encrypts files and attachments that Obsidian recognizes in that folder and its subfolders, in place. File names and folder structure remain visible.
 
 > [!WARNING]
-> Test encryption, editing, locking, and decryption in a spare vault first. Back up the entire folder separately and pause sync before conversion. Keep both your password and `JotElm.folderkey`. Losing either can prevent recovery. Back up again after changing the password. Choose **Remove encryption permanently** before disabling or uninstalling JotElm.
+> Test encryption, editing, locking, and decryption in a spare vault first. Back up the folder separately and pause sync before conversion. Keep your password and `JotElm.folderkey`. Losing either can prevent recovery. Back up again after a password change. Before disabling or uninstalling JotElm, choose **Remove encryption permanently** for every encrypted folder.
 
-JotElm wraps selected Obsidian Vault methods. Other plugins may read unlocked content. Encryption excludes hidden files, attachments stored elsewhere, caches, previous versions, and sync history. Files written by external apps can remain unencrypted until the next unlock.
+Encryption wraps some Obsidian Vault methods. Other plugins may read unlocked content. Hidden files, attachments outside the folder, caches, old versions, and sync history remain outside its scope. Files added by other apps can remain unencrypted until the next unlock.
 
-Avoid editing encrypted files directly. If conversion stops, keep the key and all temporary files, then unlock again to check recovery. You can still open legacy `.jotelm` private spaces.
+Do not edit encrypted files directly. If conversion stops, keep the key and all temporary files, then unlock again to check recovery. You can still open legacy `.jotelm` spaces.
 
-## Development and support
+## Support
+
+[Report a bug](https://github.com/ShaneYa0/JotElm/issues) with your Obsidian and JotElm versions, steps to reproduce it, and a small example free of private notes and credentials.
 
 Obsidian loads `main.js` directly. No build step is required. Run `node --check main.js` to check syntax.
-
-When [reporting a bug](https://github.com/ShaneYa0/JotElm/issues), include your Obsidian and JotElm versions, steps to reproduce the problem, and a small example with no private notes or credentials.
 
 [MIT](./LICENSE) © ShaneYa0
